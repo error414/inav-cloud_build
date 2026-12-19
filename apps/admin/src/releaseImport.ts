@@ -1,4 +1,14 @@
-import type { GroupSelection, ReleaseDoc, ReleaseGroup, ReleaseTag, ReleaseTarget, TagVisibility, TargetOverride } from './types';
+import { codeProblem, validateLinks, valueDefinitionProblem, type ValidationResult } from '@inav-cloud-build/selection';
+import type {
+	GroupSelection,
+	ReleaseDoc,
+	ReleaseGroup,
+	ReleaseTag,
+	ReleaseTarget,
+	TagType,
+	TagVisibility,
+	TargetOverride,
+} from './types';
 
 // JSON file with the groups and targets of one release. The shapes are the same as inside
 // a release of the catalog format (docs/catalog.example.json):
@@ -13,9 +23,11 @@ import type { GroupSelection, ReleaseDoc, ReleaseGroup, ReleaseTag, ReleaseTarge
 
 export const TAG_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 export const TARGET_NAME = /^[A-Za-z0-9_]{1,64}$/;
+export const CPU_MAX = 32;
 
 const SELECTIONS: GroupSelection[] = ['any', 'at_least_one', 'only_one'];
 const VISIBILITIES: TagVisibility[] = ['always', 'never', 'depends'];
+const TYPES: TagType[] = ['switch', 'int'];
 
 export interface ReleaseImport {
 	groups?: ReleaseGroup[];
@@ -42,6 +54,12 @@ function optionalString(value: unknown, where: string): string | undefined {
 	return value;
 }
 
+function optionalNumber(value: unknown, where: string): number | null {
+	if (value === undefined || value === null) return null;
+	if (typeof value !== 'number' || !Number.isInteger(value)) throw new Error(`${where} must be a whole number.`);
+	return value;
+}
+
 function oneOf<T extends string>(value: unknown, options: T[], where: string): T | undefined {
 	if (value === undefined) return undefined;
 	if (!options.includes(value as T)) throw new Error(`${where} must be one of: ${options.join(', ')}.`);
@@ -54,6 +72,22 @@ export function compileWithParts(text: string): string[] {
 		.split(',')
 		.map((part) => part.trim())
 		.filter(Boolean);
+}
+
+/** The requirements between the tags, the default selection and what the targets do to them. */
+function checkLinks(groups: ReleaseGroup[], targets: ReleaseTarget[]): ValidationResult {
+	return validateLinks(
+		groups.map((group) => ({
+			...group,
+			tags: group.tags.map((tag) => ({ ...tag, dependsOn: tag.visible === 'depends' ? tag.dependsOn : [] })),
+		})),
+		targets,
+	);
+}
+
+/** Things in a release that can be saved, but probably do not work as meant. */
+export function releaseWarnings(groups: ReleaseGroup[], targets: ReleaseTarget[]): string[] {
+	return releaseProblem(groups, targets) === null ? checkLinks(groups, targets).warnings : [];
 }
 
 /** What stops a release from being saved, or null. Used by the editor and after loading a file. */
@@ -73,10 +107,15 @@ export function releaseProblem(groups: ReleaseGroup[], targets: ReleaseTarget[])
 	const dupTags = duplicates(tags.map((t) => t.key));
 	if (dupTags.length > 0) return `Tag listed more than once (a tag belongs to one group): ${dupTags.join(', ')}.`;
 
+	const codes = codeProblem(tags);
+	if (codes) return codes;
+
 	const keys = new Set(tags.map((t) => t.key));
 	for (const tag of tags) {
 		const badDefine = compileWithParts(tag.compileWith).filter((part) => !TAG_KEY.test(part));
 		if (badDefine.length > 0) return `Tag ${tag.key}: "must be compiled with" has an invalid name: ${badDefine.join(', ')}.`;
+		const numberProblem = valueDefinitionProblem(tag);
+		if (numberProblem) return numberProblem;
 		if (tag.visible !== 'depends') continue;
 		if (tag.dependsOn.length === 0) return `Tag ${tag.key}: choose the tags it depends on.`;
 		if (tag.dependsOn.includes(tag.key)) return `Tag ${tag.key} cannot depend on itself.`;
@@ -85,26 +124,42 @@ export function releaseProblem(groups: ReleaseGroup[], targets: ReleaseTarget[])
 	}
 
 	for (const target of targets) {
+		if (target.cpu.length > CPU_MAX) return `Target ${target.name}: the CPU name is longer than ${CPU_MAX} characters.`;
 		const missing = target.tags.filter((t) => !keys.has(t.key)).map((t) => t.key);
 		if (missing.length > 0) return `Target ${target.name} overrides a tag that is not in the release: ${missing.join(', ')}.`;
 	}
-	return null;
+	return checkLinks(groups, targets).errors[0] ?? null;
 }
 
 function parseTag(tag: unknown, where: string): ReleaseTag {
 	if (!isObject(tag)) throw new Error(`${where} must be an object with "key".`);
 	if (typeof tag.key !== 'string' || !TAG_KEY.test(tag.key)) throw new Error(`${where}: invalid tag key ${JSON.stringify(tag.key)}.`);
 	const visible = oneOf(tag.visible, VISIBILITIES, `${where}.visible`) ?? 'always';
-	if (tag.dependsOn !== undefined && (!Array.isArray(tag.dependsOn) || tag.dependsOn.some((k) => typeof k !== 'string'))) {
-		throw new Error(`${where}.dependsOn must be a list of tag keys.`);
-	}
+	const keys = (field: 'dependsOn' | 'requires' | 'requiresIfAllowed'): string[] => {
+		const value = tag[field];
+		if (value === undefined) return [];
+		if (!Array.isArray(value) || value.some((k) => typeof k !== 'string')) {
+			throw new Error(`${where}.${field} must be a list of tag keys.`);
+		}
+		return [...new Set(value as string[])];
+	};
+	const dependsOn = keys('dependsOn');
+	const type = oneOf(tag.type, TYPES, `${where}.type`) ?? 'switch';
+	const number = (field: 'value' | 'min' | 'max') => (type === 'int' ? optionalNumber(tag[field], `${where}.${field}`) : null);
 	return {
 		key: tag.key,
 		description: optionalString(tag.description, `${where}.description`) ?? '',
 		default: optionalBoolean(tag.default, `${where}.default`) ?? false,
 		compileWith: compileWithParts(optionalString(tag.compileWith, `${where}.compileWith`) ?? '').join(', '),
 		visible,
-		dependsOn: visible === 'depends' ? [...new Set((tag.dependsOn as string[] | undefined) ?? [])] : [],
+		dependsOn: visible === 'depends' ? dependsOn : [],
+		requires: keys('requires'),
+		requiresIfAllowed: keys('requiresIfAllowed'),
+		type,
+		value: number('value'),
+		min: number('min'),
+		max: number('max'),
+		code: optionalNumber(tag.code, `${where}.code`),
 	};
 }
 
@@ -160,17 +215,25 @@ export function parseReleaseImport(text: string, current: ReleaseDoc): ReleaseIm
 				if (!isObject(tag)) throw new Error(`${where} must be an object with "key".`);
 				if (typeof tag.key !== 'string' || !TAG_KEY.test(tag.key)) throw new Error(`${where}: invalid tag key ${JSON.stringify(tag.key)}.`);
 				const allowed = optionalBoolean(tag.allowed, `${where}.allowed`) ?? true;
-				if (!allowed) return { key: tag.key, allowed, default: null };
+				if (!allowed) return { key: tag.key, allowed, default: null, value: null, min: null, max: null };
 				// An override either denies the tag or allows it with its own default.
 				if (typeof tag.default !== 'boolean') {
 					throw new Error(`${where}: tag ${tag.key} needs "default": true or false (or "allowed": false).`);
 				}
-				return { key: tag.key, allowed, default: tag.default };
+				return {
+					key: tag.key,
+					allowed,
+					default: tag.default,
+					value: optionalNumber(tag.value, `${where}.value`),
+					min: optionalNumber(tag.min, `${where}.min`),
+					max: optionalNumber(tag.max, `${where}.max`),
+				};
 			});
 			const dup = duplicates(overrides.map((t) => t.key));
 			if (dup.length > 0) throw new Error(`Target ${name}: tag listed more than once: ${dup.join(', ')}`);
 			return {
 				name,
+				cpu: (optionalString(object.cpu, `Target ${name}: "cpu"`) ?? '').trim(),
 				enabled: optionalBoolean(object.enabled, `Target ${name}: "enabled"`) ?? true,
 				tags: overrides.sort((a, b) => a.key.localeCompare(b.key)),
 			};
@@ -186,7 +249,7 @@ export function parseReleaseImport(text: string, current: ReleaseDoc): ReleaseIm
 	return result;
 }
 
-/** The same format for download; defaults are left out and a target without overrides is just its name. */
+/** The same format for download; defaults are left out and a target with nothing of its own is just its name. */
 export function exportReleaseImport(release: ReleaseDoc): string {
 	const doc = {
 		groups: release.groups.map((group) => ({
@@ -200,12 +263,24 @@ export function exportReleaseImport(release: ReleaseDoc): string {
 				...(tag.compileWith.trim() ? { compileWith: tag.compileWith } : {}),
 				...(tag.visible !== 'always' ? { visible: tag.visible } : {}),
 				...(tag.visible === 'depends' ? { dependsOn: tag.dependsOn } : {}),
+				...(tag.requires.length > 0 ? { requires: tag.requires } : {}),
+				...(tag.requiresIfAllowed.length > 0 ? { requiresIfAllowed: tag.requiresIfAllowed } : {}),
+				...(tag.type === 'int'
+					? {
+							type: tag.type,
+							value: tag.value,
+							...(tag.min !== null ? { min: tag.min } : {}),
+							...(tag.max !== null ? { max: tag.max } : {}),
+						}
+					: {}),
+				...(tag.code !== null ? { code: tag.code } : {}),
 			})),
 		})),
 		targets: release.targets.map((target) => {
-			if (target.enabled && target.tags.length === 0) return target.name;
+			if (target.enabled && target.tags.length === 0 && target.cpu === '') return target.name;
 			return {
 				name: target.name,
+				...(target.cpu !== '' ? { cpu: target.cpu } : {}),
 				...(target.enabled ? {} : { enabled: false }),
 				...(target.tags.length > 0
 					? {
@@ -213,6 +288,9 @@ export function exportReleaseImport(release: ReleaseDoc): string {
 								key: t.key,
 								...(t.allowed ? {} : { allowed: false }),
 								...(t.allowed && t.default !== null ? { default: t.default } : {}),
+								...(t.allowed && t.value !== null ? { value: t.value } : {}),
+								...(t.allowed && t.min !== null ? { min: t.min } : {}),
+								...(t.allowed && t.max !== null ? { max: t.max } : {}),
 							})),
 						}
 					: {}),

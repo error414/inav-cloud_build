@@ -1,4 +1,4 @@
-import type { GroupSelection, TagVisibility } from './selection';
+import type { GroupSelection, TagType, TagVisibility } from '@inav-cloud-build/selection';
 
 export class ApiError extends Error {
 	constructor(
@@ -60,6 +60,14 @@ export interface Tag {
 	/** always = offered; never = hidden, follows its default; depends = offered with the tags of dependsOn. */
 	visible: TagVisibility;
 	dependsOn: string[];
+	/** Tags that are selected, and cannot be deselected, while this tag is selected. */
+	requires: string[];
+	/** switch = on or off; int = on top of that a whole number, sent as "KEY=5". */
+	type: TagType;
+	/** For an int tag: the number it starts with and its limits (null = no limit). */
+	value: number | null;
+	min: number | null;
+	max: number | null;
 }
 
 export interface Group {
@@ -118,6 +126,8 @@ export const cloud = {
 		api.post<Job>('/api/jobs', { release, target, tags }),
 	job: (id: string) => api.get<Job>(`/api/jobs/${enc(id)}`),
 	log: (id: string, after: number) => api.get<JobLog>(`/api/jobs/${enc(id)}/log?after=${after}`),
+	/** The whole log; the live chunks are gone once the job finishes. */
+	logText: (id: string) => api.get<{ text: string; finished: boolean }>(`/api/jobs/${enc(id)}/log/text`),
 	downloadUrl: (id: string) => `/api/jobs/${enc(id)}/download`,
 	logDownloadUrl: (id: string) => `/api/jobs/${enc(id)}/log/download`,
 };

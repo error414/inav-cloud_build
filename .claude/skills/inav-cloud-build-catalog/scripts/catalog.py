@@ -31,11 +31,17 @@ BUILDABLE_PREFIXES = ("target_stm32", "target_at32")
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 RELEASE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 DIRECTIVE_RE = re.compile(r"^\s*#\s*(\w+)\s*(.*?)\s*$")
 TARGET_CALL_RE = re.compile(r"\b(target_\w+)\s*\(\s*([A-Za-z0-9_]+)([^)]*)\)")
 
 SELECTIONS = ("any", "at_least_one", "only_one")
 VISIBILITIES = ("always", "never", "depends")
+TYPES = ("switch", "int")
+INT_MIN, INT_MAX = -(2**31), 2**31 - 1
+CODE_MIN, CODE_MAX = 1, 65535  # a tag code fits 16 bits; 0 is kept for "no tag"
+# Defined for every build by the build image; a tag must not define them again.
+RESERVED_DEFINES = {"CLOUD_BUILD", "CLOUD_HASH"}
 
 
 def fail(message):
@@ -58,15 +64,25 @@ def strip_c_comments(text):
     return re.sub(r"//[^\n]*", "", text)
 
 
-def parse_cloud_tags(path):
-    """Macros defined inside '#ifndef CLOUD_BUILD' blocks: [{key, line}] in file order.
+NUMBER_RE = re.compile(r"^\(?\s*(-?(?:0[xX][0-9a-fA-F]+|[0-9]+))[uUlL]*\s*\)?$")
 
-    A cloud build compiles with -DCLOUD_BUILD, so these stay undefined until the
-    service passes -D<KEY> for the tags the user selected.
+
+def parse_cloud_tags(path):
+    """What common.h lets a cloud build set: (switches, numbers), each in file order.
+
+    switches: macros defined inside '#ifndef CLOUD_BUILD' blocks, [{key, line}]. A cloud build
+    compiles with -DCLOUD_BUILD, so these stay undefined until the service passes -D<KEY> for
+    the tags the user selected.
+
+    numbers: macros with a whole number as value inside their own '#ifndef <KEY>' guard,
+    [{key, line, value}]. The service can pass -D<KEY>=<number> for those (a tag of type int);
+    without it the firmware keeps the value written here.
     """
     source = path.read_text(encoding="utf-8", errors="replace")
     tags = {}
+    numbers = {}
     stack = []  # True for frames opened by '#ifndef CLOUD_BUILD'
+    guards = []  # per frame: the macro of an '#ifndef <MACRO>', else None
     for number, line in enumerate(strip_c_comments(source).splitlines(), start=1):
         m = DIRECTIVE_RE.match(line)
         if not m:
@@ -74,6 +90,7 @@ def parse_cloud_tags(path):
         directive, rest = m.groups()
         if directive in ("if", "ifdef", "ifndef"):
             stack.append(directive == "ifndef" and rest == "CLOUD_BUILD")
+            guards.append(rest if directive == "ifndef" else None)
         elif directive in ("else", "elif"):
             if stack and stack[-1]:
                 fail(f"{path}:{number}: #{directive} on an '#ifndef CLOUD_BUILD' block is not supported")
@@ -81,19 +98,27 @@ def parse_cloud_tags(path):
             if not stack:
                 fail(f"{path}:{number}: unbalanced #endif")
             stack.pop()
-        elif directive == "define" and any(stack):
+            guards.pop()
+        elif directive == "define" and not any(stack):
+            parts = rest.split(None, 1)
+            value = NUMBER_RE.match(parts[1]) if len(parts) > 1 else None
+            if value and guards and guards[-1] == parts[0] and KEY_RE.match(parts[0]) and parts[0] not in numbers:
+                numbers[parts[0]] = {"key": parts[0], "line": number, "value": int(value.group(1), 0)}
+        elif directive == "define":
             parts = rest.split(None, 1)
             name = parts[0]
             if len(parts) > 1:
-                # The service passes -D<KEY> only; a tag cannot carry a value.
-                fail(f"{path}:{number}: {name} has a value, it cannot be a cloud build tag")
+                # A switch is passed as a bare -D<KEY>. A macro with a number belongs outside the
+                # block, in its own '#ifndef <KEY>' guard, where it is a number tag.
+                fail(f"{path}:{number}: {name} has a value, so it cannot be a switch tag; "
+                     f"move it out of the '#ifndef CLOUD_BUILD' block into '#ifndef {name}'")
             if "(" in name or not KEY_RE.match(name):
                 fail(f"{path}:{number}: {name} is not usable as a tag key")
             if name not in tags:
                 tags[name] = {"key": name, "line": number}
     if stack:
         fail(f"{path}: unterminated #if block")
-    return list(tags.values())
+    return list(tags.values()), list(numbers.values())
 
 
 def parse_targets(root, tag_keys):
@@ -165,13 +190,51 @@ def source_uses(root, name):
     return {0: True, 1: False}.get(result.returncode)
 
 
+def source_guard(root, name):
+    """Is the macro defined inside '#ifndef <name>' somewhere under src/, so that -D<name>=<number>
+    replaces its value instead of clashing with it? None when git cannot tell."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "grep", "-q", "-E", "-e", rf"^\s*#\s*ifndef\s+{name}\s*$", "--", "src"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    return {0: True, 1: False}.get(result.returncode)
+
+
+def target_header_defines(root, directory, name):
+    """How target.h of a target directory defines the macro: "guarded" (inside '#ifndef <name>'),
+    "plain", or None when it does not."""
+    header = root / "src" / "main" / "target" / directory / "target.h"
+    if not header.exists():
+        return None
+    guards, found = [], None
+    for line in strip_c_comments(header.read_text(encoding="utf-8", errors="replace")).splitlines():
+        m = DIRECTIVE_RE.match(line)
+        if not m:
+            continue
+        directive, rest = m.groups()
+        if directive in ("if", "ifdef", "ifndef"):
+            guards.append(rest if directive == "ifndef" else None)
+        elif directive == "endif" and guards:
+            guards.pop()
+        elif directive == "define" and rest.split(None, 1)[0] == name:
+            if name not in guards:
+                return "plain"
+            found = "guarded"
+    return found
+
+
 def scan(root):
-    tags = parse_cloud_tags(root / "src" / "main" / "target" / "common.h")
+    tags, numbers = parse_cloud_tags(root / "src" / "main" / "target" / "common.h")
     targets = parse_targets(root, [t["key"] for t in tags])
     return {
         "version": project_version(root),
         "commit": head_commit(root),
         "tags": tags,
+        # Macros of common.h that can be number tags ("type": "int"), with the firmware's own value.
+        "numberTags": numbers,
         "targets": targets,
     }
 
@@ -181,6 +244,217 @@ def scan(root):
 
 def compile_with_parts(text):
     return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def key_list(tag, field):
+    """A list of tag keys of a tag; empty when the field is missing or malformed (reported elsewhere)."""
+    value = tag.get(field, [])
+    return value if isinstance(value, list) and all(isinstance(k, str) for k in value) else []
+
+
+def check_number(tag, errors, warnings):
+    """The number part of a tag: "type": "int" with "value" and optional "min" and "max"."""
+    key = tag["key"]
+    kind = tag.get("type", "switch")
+    if kind not in TYPES:
+        errors.append(f"tag {key}: type must be one of {', '.join(TYPES)}")
+        return
+    if kind != "int":
+        used = [f for f in ("value", "min", "max") if tag.get(f) is not None]
+        if used:
+            warnings.append(f'tag {key}: {", ".join(used)} is ignored unless type is "int"')
+        return
+    numbers = {}
+    for field in ("value", "min", "max"):
+        number = tag.get(field)
+        if number is None:
+            continue
+        if isinstance(number, bool) or not isinstance(number, int) or not INT_MIN <= number <= INT_MAX:
+            errors.append(f"tag {key}: {field} must be a whole number that fits 32 bits")
+            return
+        numbers[field] = number
+    if "value" not in numbers:
+        errors.append(f'tag {key}: type "int" needs a "value" to start with')
+        return
+    low, high = numbers.get("min"), numbers.get("max")
+    if low is not None and high is not None and low > high:
+        errors.append(f"tag {key}: min is greater than max")
+    elif (low is not None and numbers["value"] < low) or (high is not None and numbers["value"] > high):
+        errors.append(f"tag {key}: value {numbers['value']} is outside min and max")
+
+
+def check_override_number(target, override, tag, errors):
+    """A target's own "value", "min" and "max" of a number tag; left out = as in the release."""
+    own = {f: override[f] for f in ("value", "min", "max") if override.get(f) is not None}
+    if not own or tag is None or not override.get("allowed", True):
+        return
+    if tag.get("type", "switch") != "int":
+        errors.append(f"target {target}: tag {tag['key']} is a switch, so its override cannot carry a number")
+        return
+    problems = []
+    check_number({**tag, **own}, problems, [])
+    errors.extend(f"target {target}: {problem}" for problem in problems)
+
+
+def check_text(value, limit, where, errors):
+    if not isinstance(value, str):
+        errors.append(f"{where} must be text")
+    elif len(value) > limit:
+        errors.append(f"{where} is longer than {limit} characters")
+
+
+def is_offered(tag, selected):
+    """Can the user pick the tag, given what is selected?"""
+    visible = tag.get("visible", "always")
+    if visible == "depends":
+        return any(k in selected for k in key_list(tag, "dependsOn"))
+    return visible != "never"
+
+
+def resolve_selection(tags, edges, picked):
+    """What is really compiled from what was picked, as the service works it out:
+    a hidden tag follows its default, a selected tag selects everything it requires, and a
+    dependent tag falls out with the tags it depends on unless something requires it."""
+    base = {key for key, tag in tags.items() if (bool(tag.get("default")) if tag.get("visible") == "never" else key in picked)}
+    while True:
+        selected, required, queue = set(base), set(), list(base)
+        while queue:
+            for other in edges[queue.pop()]:
+                required.add(other)
+                if other not in selected:
+                    selected.add(other)
+                    queue.append(other)
+        fallen = {
+            key for key in base
+            if tags[key].get("visible") == "depends" and key not in required and not is_offered(tags[key], selected)
+        }
+        if not fallen:
+            return selected
+        base -= fallen
+
+
+def rule_violations(groups, tags, edges, selected):
+    """What a selection breaks. A group rule counts only the tags offered right now (a required
+    tag counts as selected); a group with nothing to offer asks for nothing."""
+    problems = []
+    for key in tags:
+        if key not in selected:
+            continue
+        for other in edges[key]:
+            if tags[other].get("visible") == "depends" and not is_offered(tags[other], selected):
+                parents = " or ".join(f'"{k}"' for k in key_list(tags[other], "dependsOn"))
+                problems.append(f'"{key}" requires "{other}", which is available only with {parents}.')
+    for name, selection, group_tags in groups:
+        offered = [tag for tag in group_tags if is_offered(tag, selected)]
+        if selection == "any" or not offered:
+            continue
+        count = sum(1 for tag in offered if tag["key"] in selected)
+        if selection == "at_least_one" and count == 0:
+            problems.append(f'Select at least one option in "{name}".')
+        elif selection == "only_one" and count != 1:
+            problems.append(f'Select exactly one option in "{name}" ({count} are on).')
+    return problems
+
+
+def unavailable_tags(tags, denied):
+    """Tags a target does not have: the denied ones, tags that require a missing tag, and
+    dependent tags left without any of the tags they depend on (as the service works it out)."""
+    gone = set(denied)
+    changed = True
+    while changed:
+        changed = False
+        for key, tag in tags.items():
+            if key in gone:
+                continue
+            depends_on = key_list(tag, "dependsOn")
+            if any(k in gone for k in key_list(tag, "requires")) or (
+                tag.get("visible") == "depends" and all(k in gone or k not in tags for k in depends_on)
+            ):
+                gone.add(key)
+                changed = True
+    return gone
+
+
+def check_links(all_tags, targets, errors, warnings):
+    """The links between the tags, the default selection and what the targets do to them:
+    the same checks the service runs on import (validateLinks in packages/selection)."""
+    tags = {tag["key"]: tag for _, tag in all_tags}
+    before = len(errors)
+    for key, tag in tags.items():
+        for field in ("requires", "requiresIfAllowed"):
+            value = tag.get(field, [])
+            if not isinstance(value, list) or any(not isinstance(k, str) for k in value):
+                errors.append(f"tag {key}: {field} must be a list of tag keys")
+        hard, soft = key_list(tag, "requires"), key_list(tag, "requiresIfAllowed")
+        if key in hard + soft:
+            errors.append(f"tag {key} cannot require itself")
+        for missing in sorted(set(hard + soft) - set(tags)):
+            errors.append(f"tag {key} requires {missing}, which is not a tag of the release")
+        for both in sorted(set(hard) & set(soft)):
+            errors.append(f'tag {key} lists {both} in both "requires" and "requiresIfAllowed"')
+        for other in hard + soft:
+            if other != key and other in tags and tags[other].get("visible") == "never" and not tags[other].get("default"):
+                errors.append(f"tag {key} requires {other}, which is hidden and off, so it could never be met")
+    if len(errors) > before:
+        return
+
+    edges = {key: key_list(tag, "requires") + key_list(tag, "requiresIfAllowed") for key, tag in tags.items()}
+    done, path = set(), []
+
+    def visit(key):
+        if key in path:
+            return path[path.index(key):] + [key]
+        if key in done:
+            return None
+        path.append(key)
+        for other in edges[key]:
+            cycle = visit(other)
+            if cycle:
+                return cycle
+        path.pop()
+        done.add(key)
+        return None
+
+    for key in tags:
+        cycle = visit(key)
+        if cycle:
+            errors.append(f"tags require each other in a circle: {' -> '.join(cycle)}")
+            return
+
+    # The default selection, as a request without tags gets it.
+    selected = resolve_selection(tags, edges, {key for key, tag in tags.items() if tag.get("default")})
+    for key in sorted(selected):
+        off = [other for other in edges[key] if not tags[other].get("default")]
+        if tags[key].get("default") and off:
+            errors.append(f"tag {key} is on by default and requires {', '.join(off)}, which is off by default")
+    groups = {}
+    for group, tag in all_tags:
+        groups.setdefault(id(group), (group["name"].strip(), group.get("selection", "any"), []))[2].append(tag)
+    for problem in rule_violations(groups.values(), tags, edges, selected):
+        warnings.append(
+            f"the default selection breaks a rule: {problem} "
+            "The client corrects it on screen, but an API request without tags is rejected."
+        )
+
+    # A requirement that a target override makes impossible: the requiring tag is lost there too.
+    lost = {}
+    for target in targets:
+        if not isinstance(target, dict) or not isinstance(target.get("tags"), list):
+            continue
+        denied = {o.get("key") for o in target["tags"] if isinstance(o, dict) and o.get("allowed", True) is False}
+        if not denied:
+            continue
+        gone = unavailable_tags(tags, denied)
+        for key in gone - denied:
+            missing = next((k for k in key_list(tags[key], "requires") if k in gone), None)
+            if missing:
+                lost.setdefault((key, missing), []).append(target.get("name"))
+    for (key, missing), names in sorted(lost.items()):
+        shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+        warnings.append(
+            f"tag {key} requires {missing}, which {len(names)} target(s) deny, so {key} is not offered there: {shown}. "
+            'Use "requiresIfAllowed" to offer it anyway.'
+        )
 
 
 def check_document(doc, facts):
@@ -202,8 +476,13 @@ def check_document(doc, facts):
                 errors.append(f"release name {name!r} is invalid")
             if not isinstance(release.get("gitRef"), str) or not release["gitRef"]:
                 errors.append(f"release {name}: gitRef is missing")
+            elif len(release["gitRef"]) > 200:
+                errors.append(f"release {name}: gitRef is longer than 200 characters")
             if release.get("status", "draft") not in ("draft", "ready", "disabled"):
                 errors.append(f"release {name}: status must be draft, ready or disabled")
+            commit = release.get("commit")
+            if commit is not None and not (isinstance(commit, str) and COMMIT_RE.match(commit)):
+                errors.append(f"release {name}: commit must be a full 40-character lowercase SHA")
             check_release(release, facts, errors, warnings)
     elif "groups" in doc or "targets" in doc:
         check_release(doc, facts, errors, warnings)
@@ -233,8 +512,7 @@ def check_release(release, facts, errors, warnings):
             errors.append(f'group "{name}": the name is longer than 100 characters')
         if group.get("selection", "any") not in SELECTIONS:
             errors.append(f'group "{name}": selection must be one of {", ".join(SELECTIONS)}')
-        if len(group.get("description", "")) > 500:
-            errors.append(f'group "{name}": the description is longer than 500 characters')
+        check_text(group.get("description", ""), 500, f'group "{name}": the description', errors)
         tags = group.get("tags", [])
         if not isinstance(tags, list):
             errors.append(f'group "{name}": "tags" must be a list')
@@ -251,7 +529,9 @@ def check_release(release, facts, errors, warnings):
     for key in sorted({k for k in keys if keys.count(k) > 1}):
         errors.append(f"tag {key} is listed more than once (a tag belongs to exactly one group)")
     key_set = set(keys)
+    tags_by_key = {tag["key"]: tag for _, tag in all_tags}
 
+    seen_codes = {}
     for group, tag in all_tags:
         key = tag["key"]
         visible = tag.get("visible", "always")
@@ -272,32 +552,32 @@ def check_release(release, facts, errors, warnings):
             warnings.append(f'tag {key}: dependsOn is ignored unless visible is "depends"')
         if not isinstance(tag.get("default", False), bool):
             errors.append(f"tag {key}: default must be true or false")
-        if len(tag.get("description", "")) > 500:
-            errors.append(f"tag {key}: the description is longer than 500 characters")
+        check_text(tag.get("description", ""), 500, f"tag {key}: the description", errors)
         compile_with = tag.get("compileWith", "")
         if not isinstance(compile_with, str):
             errors.append(f'tag {key}: compileWith must be text such as "USE_A, USE_B"')
             compile_with = ""
+        elif len(compile_with) > 2000:
+            errors.append(f"tag {key}: compileWith is longer than 2000 characters")
         for part in compile_with_parts(compile_with):
             if not KEY_RE.match(part):
                 errors.append(f"tag {key}: compileWith has an invalid name: {part!r}")
+        for name in sorted({key, *compile_with_parts(compile_with)} & RESERVED_DEFINES):
+            errors.append(f"tag {key}: {name} is defined for every build and cannot be used here")
+        check_number(tag, errors, warnings)
+        code = tag.get("code")
+        if code is not None:
+            if isinstance(code, bool) or not isinstance(code, int) or not CODE_MIN <= code <= CODE_MAX:
+                errors.append(f"tag {key}: code must be a whole number from {CODE_MIN} to {CODE_MAX}")
+            elif code in seen_codes:
+                errors.append(f"tags {seen_codes[code]} and {key} have the same code {code}")
+            else:
+                seen_codes[code] = key
         if not tag.get("description"):
             warnings.append(f"tag {key} has no description; users will see the bare macro name")
 
-    # Rules of the groups against the defaults: a request without tags uses the defaults,
-    # and the API rejects it when they break a rule.
-    for group in groups:
-        if not isinstance(group, dict) or not isinstance(group.get("tags"), list):
-            continue
-        always = [t for t in group["tags"] if isinstance(t, dict) and t.get("visible", "always") == "always"]
-        on = [t["key"] for t in always if t.get("default")]
-        selection = group.get("selection", "any")
-        if selection == "only_one" and always and len(on) != 1:
-            warnings.append(
-                f'group "{group.get("name")}" (only_one) has {len(on)} always-visible tags on by default; make it exactly one'
-            )
-        if selection == "at_least_one" and always and not on:
-            warnings.append(f'group "{group.get("name")}" (at_least_one) has no tag on by default')
+    if all(tag["key"] in key_set and keys.count(tag["key"]) == 1 for _, tag in all_tags):
+        check_links(all_tags, targets, errors, warnings)
 
     seen_targets = set()
     for target in targets:
@@ -309,6 +589,13 @@ def check_release(release, facts, errors, warnings):
         if name in seen_targets:
             errors.append(f"target {name} is listed more than once")
         seen_targets.add(name)
+        if not isinstance(item.get("enabled", True), bool):
+            errors.append(f'target {name}: "enabled" must be true or false')
+        if not isinstance(item.get("cpu", ""), str) or len(item.get("cpu", "")) > 32:
+            errors.append(f'target {name}: "cpu" must be text of at most 32 characters')
+        if not isinstance(item.get("tags", []), list):
+            errors.append(f'target {name}: "tags" must be a list')
+            continue
         seen_overrides = set()
         for override in item.get("tags", []):
             if not isinstance(override, dict) or override.get("key") not in key_set:
@@ -317,16 +604,40 @@ def check_release(release, facts, errors, warnings):
             if override["key"] in seen_overrides:
                 errors.append(f"target {name}: tag {override['key']} is overridden twice")
             seen_overrides.add(override["key"])
+            if not isinstance(override.get("allowed", True), bool):
+                errors.append(f'target {name}: "allowed" of {override["key"]} must be true or false')
             if override.get("allowed", True) and not isinstance(override.get("default"), bool):
                 errors.append(f'target {name}: override of {override["key"]} needs "default": true or false (or "allowed": false)')
+            check_override_number(name, override, tags_by_key.get(override["key"]), errors)
 
     if facts is None:
         return
 
     # Against the source tree.
     gated = {t["key"] for t in facts["tags"]}
-    for key in sorted(key_set - gated):
-        errors.append(
+    number_keys = {tag["key"] for _, tag in all_tags if tag.get("type") == "int"}
+    stock = {t["key"]: t["value"] for t in facts.get("numberTags", [])}
+    unswitchable = warnings if facts.get("allowUnswitchable") else errors
+    for key in sorted(number_keys):
+        tag = tags_by_key[key]
+        if key in gated:
+            errors.append(
+                f"tag {key} is a number tag, but common.h defines it as a switch inside '#ifndef CLOUD_BUILD'"
+            )
+        elif facts["root"] is not None and source_uses(facts["root"], key) is False:
+            unswitchable.append(f"number tag {key}: nothing under src/ uses the macro, so its number would change nothing")
+        elif facts["root"] is not None and source_guard(facts["root"], key) is False:
+            unswitchable.append(
+                f"number tag {key}: no '#ifndef {key}' guards its #define under src/, so -D{key}=<number> "
+                "would redefine the macro and the build fails (warnings are errors)"
+            )
+        if key in stock and isinstance(tag.get("value"), int) and tag["value"] != stock[key]:
+            warnings.append(
+                f"number tag {key}: value {tag['value']} differs from the {stock[key]} of common.h, "
+                "so a cloud build with the tag selected starts with another number than a stock build"
+            )
+    for key in sorted(key_set - gated - number_keys):
+        (warnings if facts.get("allowUnswitchable") else errors).append(
             f"tag {key} is not defined inside an '#ifndef CLOUD_BUILD' block of common.h; "
             "selecting it would change nothing (or the stock build already has it on)"
         )
@@ -350,6 +661,16 @@ def check_release(release, facts, errors, warnings):
         if item.get("enabled", True) and not fact["buildable"]:
             warnings.append(f"target {fact['name']} is enabled, but {fact['function']}() is not built by the service")
         overrides = {o["key"]: o for o in item.get("tags", []) if isinstance(o, dict) and "key" in o}
+        if facts["root"] is not None and item.get("enabled", True):
+            for key in sorted(number_keys):
+                if overrides.get(key, {}).get("allowed", True) is False:
+                    continue
+                if target_header_defines(facts["root"], fact["directory"], key) == "plain":
+                    warnings.append(
+                        f"target {fact['name']}: target.h defines {key} without an '#ifndef {key}' guard, so a "
+                        f"build with the tag fails there on a redefinition; guard the define or give the target "
+                        f'the override {{"key": "{key}", "allowed": false}}'
+                    )
         for key in fact["forcedTags"]:
             override = overrides.get(key)
             if override is None or not override.get("allowed", True) or override.get("default") is not True:
@@ -388,6 +709,9 @@ def cmd_scan(args, root):
         print(f"{len(facts['tags'])} switchable tags in common.h:")
         for tag in facts["tags"]:
             print(f"  {tag['key']} (line {tag['line']})")
+        print(f"{len(facts['numberTags'])} number macros in common.h that can be number tags (own '#ifndef' guard):")
+        for tag in facts["numberTags"]:
+            print(f"  {tag['key']} = {tag['value']} (line {tag['line']})")
         enabled = [t for t in targets if t["enabled"]]
         print(f"{len(targets)} targets, {len(enabled)} enabled, "
               f"{sum(1 for t in targets if t['skipReleases'])} SKIP_RELEASES, "
@@ -424,10 +748,8 @@ def cmd_build(args, root):
     for target in facts["targets"]:
         enabled = target["enabled"] or (args.include_skipped and target["buildable"])
         own = overrides.get(target["name"], [])
-        if enabled and not own:
-            targets.append(target["name"])
-            continue
-        item = {"name": target["name"]}
+        # The processor as the target_*() call of the board names it, e.g. STM32F405XG.
+        item = {"name": target["name"], "cpu": target["mcu"].upper()}
         if not enabled:
             item["enabled"] = False
         if own:
@@ -445,6 +767,7 @@ def cmd_build(args, root):
         doc = release
 
     facts["root"] = root
+    facts["allowUnswitchable"] = args.allow_unswitchable
     errors, warnings = check_document(doc, facts)
     status = report(errors, warnings)
     if status:
@@ -496,6 +819,8 @@ def main():
     p.add_argument("--status", choices=("draft", "ready", "disabled"), default="draft")
     p.add_argument("--include-skipped", action="store_true",
                    help="enable targets marked SKIP_RELEASES instead of listing them disabled")
+    p.add_argument("--allow-unswitchable", action="store_true",
+                   help="accept tags common.h does not switch yet (a file for trying the GUI only)")
 
     p = commands.add_parser("validate", help="check a finished file")
     p.add_argument("file")

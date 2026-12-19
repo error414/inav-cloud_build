@@ -4,7 +4,7 @@ import { HttpError } from '../errors.js';
 import { objectText } from '../s3.js';
 import { getSettings } from '../settings.js';
 import { effectiveGroups, findReadyRelease, findReleaseTarget, type ReleaseRow } from './catalog.js';
-import { normalize, violations } from './selection.js';
+import { compileDefines, parseTagItem, resolve, valueProblem, violations } from '@inav-cloud-build/selection';
 
 export interface PublicJob {
 	id: string;
@@ -113,6 +113,7 @@ export async function getJobDownload(id: string): Promise<{ s3Key: string; filen
 
 /**
  * Build hash for the cache: the same commit, target and defines yield the same hex.
+ * Its first characters are also compiled into the firmware as CLOUD_HASH (see claimJob).
  */
 export function cacheKey(release: ReleaseRow, target: string, defines: string[]): string {
 	const parts = [release.commit_sha, target, [...defines].sort()];
@@ -146,30 +147,35 @@ export async function createJob(input: CreateJobInput): Promise<CreateJobResult>
 		const target = await findReleaseTarget(db, release.id, input.target);
 		if (!target) throw new HttpError(404, `Release "${release.name}" does not support target "${input.target}"`);
 
-		const groups = await effectiveGroups(db, release.id, target.release_target_id);
-		const allowed = new Map(groups.flatMap((g) => g.tags).map((t) => [t.key, t]));
-		const picked = input.tags ?? [...allowed.values()].filter((t) => t.default).map((t) => t.key);
-		const unknown = picked.filter((key) => !allowed.has(key));
+		const catalog = await effectiveGroups(db, release.id, target.release_target_id);
+		const offered = new Map(catalog.groups.flatMap((g) => g.tags).map((t) => [t.key, t]));
+		// An item is "KEY", or "KEY=5" for a number tag with the number to compile it with.
+		const values = new Map<string, number>();
+		const picked = input.tags
+			? input.tags.map((item) => {
+					const parsed = parseTagItem(item);
+					if (!parsed) throw new HttpError(400, `Invalid tag "${item}": write KEY, or KEY=<whole number> for a number tag`);
+					if (parsed.value !== null) values.set(parsed.key, parsed.value);
+					return parsed.key;
+				})
+			: [...offered.values()].filter((t) => t.default).map((t) => t.key);
+		const unknown = picked.filter((key) => !offered.has(key));
 		if (unknown.length > 0) {
-			throw new HttpError(400, `Tags not allowed for target "${target.name}": ${unknown.join(', ')}`);
+			const reasons = unknown.map((key) => (catalog.unavailable.has(key) ? `${key} (${catalog.unavailable.get(key)})` : key));
+			throw new HttpError(400, `Tags not available for target "${target.name}": ${reasons.join(', ')}`);
 		}
-		const selected = normalize(groups, picked);
-		// A hidden tag in the request is harmless (it follows its default anyway); a dependent
-		// tag without what it depends on is a mistake of the caller.
-		if (input.tags !== undefined) {
-			const stray = [...allowed.values()].find((t) => t.visible === 'depends' && picked.includes(t.key) && !selected.has(t.key));
-			if (stray) {
-				throw new HttpError(400, `Tag "${stray.key}" can be selected only together with ${stray.dependsOn.join(' or ')}`);
-			}
+		for (const [key, value] of values) {
+			const problem = valueProblem(offered.get(key)!, value);
+			if (problem) throw new HttpError(400, problem);
 		}
-		const problems = violations(groups, selected);
+		// The same rules as in the client: required tags are added, a dependent tag without
+		// what it depends on is dropped, a hidden tag follows its default. What is left has
+		// to satisfy the groups; that is not guessed for the caller.
+		const { selected } = resolve(catalog.groups, picked);
+		const problems = violations(catalog.groups, selected);
 		if (problems.length > 0) throw new HttpError(400, problems.join(' '));
 
-		const tags = [...selected].sort();
-		// What the chosen tags have to be compiled with, on top of the tags themselves.
-		const defines = [...new Set(tags.flatMap((key) => allowed.get(key)!.compileWith))]
-			.filter((key) => !selected.has(key))
-			.sort();
+		const { tags, defines } = compileDefines(catalog, selected, values);
 		const key = cacheKey(release, target.name, [...tags, ...defines]);
 
 		// Concurrent requests from one IP are serialized, otherwise the limit could be exceeded.
@@ -182,10 +188,10 @@ export async function createJob(input: CreateJobInput): Promise<CreateJobResult>
 		);
 		if (cached.rows[0]) {
 			const inserted = await db.query<{ id: string }>(
-				`INSERT INTO jobs (release_id, target_id, tags, cache_key, status, result, cached, progress, artifact_id, finished_at, defines)
-				 VALUES ($1, $2, $3, $4, 'finished', 'ok', true, 100, $5, now(), $6)
+				`INSERT INTO jobs (release_id, target_id, tags, cache_key, status, result, cached, progress, artifact_id, finished_at, defines, commit_sha)
+				 VALUES ($1, $2, $3, $4, 'finished', 'ok', true, 100, $5, now(), $6, $7)
 				 RETURNING id`,
-				[release.id, target.target_id, tags, key, cached.rows[0].id, defines],
+				[release.id, target.target_id, tags, key, cached.rows[0].id, defines, release.commit_sha],
 			);
 			return { job: await mustGet(db, inserted.rows[0]!.id), created: false };
 		}
@@ -211,11 +217,13 @@ export async function createJob(input: CreateJobInput): Promise<CreateJobResult>
 		// 3) A new job goes into the queue.
 		await enforceLimits(db, input.clientIp);
 		const inserted = await db.query<{ id: string }>(
-			`INSERT INTO jobs (release_id, target_id, tags, cache_key, defines)
-			 VALUES ($1, $2, $3, $4, $5)
+			// The commit is stored with the job: the key was made from it, so the job is built from it
+			// even if the release moves to another commit while the job waits.
+			`INSERT INTO jobs (release_id, target_id, tags, cache_key, defines, commit_sha)
+			 VALUES ($1, $2, $3, $4, $5, $6)
 			 ON CONFLICT (cache_key) WHERE status IN ('queued', 'running') DO NOTHING
 			 RETURNING id`,
-			[release.id, target.target_id, tags, key, defines],
+			[release.id, target.target_id, tags, key, defines, release.commit_sha],
 		);
 		let jobId = inserted.rows[0]?.id;
 		const created = jobId !== undefined;

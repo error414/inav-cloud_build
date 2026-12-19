@@ -68,6 +68,12 @@ export const SettingsSchema = Type.Object({
 			minimum: 5,
 			description: 'After how long a silence the worker is considered lost and its jobs return to the queue',
 		}),
+		preferWaitSeconds: Type.Integer({
+			minimum: 0,
+			maximum: 600,
+			description:
+				'How long a job waits for the preferred worker (higher priority, or fewer running builds) before any worker may take it; 0 = no preference',
+		}),
 	}),
 });
 
@@ -94,6 +100,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	workers: {
 		heartbeatSeconds: 5,
 		offlineAfterSeconds: 30,
+		preferWaitSeconds: 10,
 	},
 };
 

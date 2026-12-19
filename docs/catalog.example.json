@@ -18,8 +18,8 @@
           "name": "Sensors",
           "selection": "at_least_one",
           "tags": [
-            { "key": "USE_MAG", "description": "Compass", "default": true },
-            { "key": "USE_BARO", "description": "Barometer", "default": true },
+            { "key": "USE_MAG", "description": "Compass", "default": true, "code": 4097 },
+            { "key": "USE_BARO", "description": "Barometer", "default": true, "code": 4098 },
             {
               "key": "USE_MAG_QMC5883",
               "description": "QMC5883 compass driver",
@@ -30,21 +30,78 @@
           ]
         },
         {
+          "name": "Receiver",
+          "description": "Protocol of the radio receiver",
+          "selection": "at_least_one",
+          "tags": [
+            { "key": "USE_SERIALRX_CRSF", "description": "CRSF (Crossfire, ELRS)", "default": true },
+            { "key": "USE_SERIALRX_SBUS", "description": "S.BUS" },
+            { "key": "USE_SERIALRX_FPORT", "description": "F.Port", "requires": ["USE_TELEMETRY_SMARTPORT"] },
+            { "key": "USE_SERIALRX_MAVLINK", "description": "MAVLink RC", "requires": ["USE_TELEMETRY_MAVLINK"] }
+          ]
+        },
+        {
+          "name": "Telemetry",
+          "tags": [
+            {
+              "key": "USE_TELEMETRY_CRSF",
+              "description": "CRSF telemetry",
+              "default": true,
+              "visible": "depends",
+              "dependsOn": ["USE_SERIALRX_CRSF"]
+            },
+            {
+              "key": "USE_TELEMETRY_SBUS2",
+              "description": "S.BUS2 telemetry",
+              "visible": "depends",
+              "dependsOn": ["USE_SERIALRX_SBUS"]
+            },
+            { "key": "USE_TELEMETRY_SMARTPORT", "description": "SmartPort telemetry" },
+            { "key": "USE_TELEMETRY_MAVLINK", "description": "MAVLink telemetry" },
+            {
+              "key": "USE_MSP_OVER_TELEMETRY",
+              "description": "MSP over telemetry",
+              "default": true,
+              "visible": "depends",
+              "dependsOn": ["USE_TELEMETRY_CRSF", "USE_TELEMETRY_SMARTPORT"]
+            }
+          ]
+        },
+        {
           "name": "Peripherals",
           "tags": [
             { "key": "USE_OSD", "description": "On-screen display", "default": true },
             { "key": "USE_PITOT", "description": "Pitot tube" },
+            { "key": "USE_TERRAIN", "description": "Terrain data from the SD card", "requires": ["TERRAIN_CACHE_GRID"] },
+            {
+              "key": "TERRAIN_CACHE_GRID",
+              "description": "Terrain tiles kept in memory",
+              "default": true,
+              "visible": "depends",
+              "dependsOn": ["USE_TERRAIN"],
+              "type": "int",
+              "value": 5,
+              "min": 1,
+              "max": 20
+            },
             { "key": "CLOUD_USE_TELEMETRY", "description": "Always compiled in, never shown", "default": true, "visible": "never" }
           ]
         }
       ],
       "targets": [
-        "MATEKF405",
-        "MATEKF722",
+        {
+          "name": "MATEKF405",
+          "tags": [
+            { "key": "USE_TELEMETRY_SBUS2", "allowed": false },
+            { "key": "TERRAIN_CACHE_GRID", "default": true, "value": 3, "max": 8 }
+          ]
+        },
+        { "name": "MATEKF722", "cpu": "STM32F722XE" },
         {
           "name": "SPEEDYBEEF405V3",
           "tags": [
             { "key": "USE_MAG", "allowed": false },
+            { "key": "USE_TELEMETRY_SBUS2", "allowed": false },
             { "key": "USE_PITOT", "default": true },
             { "key": "USE_OSD", "default": false }
           ]

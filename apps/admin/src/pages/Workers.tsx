@@ -40,6 +40,7 @@ export function WorkerCard({ worker, now, actions }: { worker: Worker; now: numb
 			</div>
 			<div className="worker-jobs">
 				Builds: {worker.runningJobs.length} / {worker.capacity}
+				{worker.priority !== 0 && <span className="muted"> · priority {worker.priority}</span>}
 				{worker.runningJobs.map((id) => (
 					<Link key={id} to={`/jobs/${id}`} className="mono chip">
 						{id.slice(0, 8)}
@@ -57,8 +58,45 @@ export function WorkerCard({ worker, now, actions }: { worker: Worker; now: numb
 					/>
 				</div>
 			)}
+			{worker.status !== 'new' && (
+				<div className="muted">
+					<Link to={`/workers/${worker.id}/log`}>Build image log</Link>
+				</div>
+			)}
 			{actions && <div className="worker-actions">{actions}</div>}
 		</div>
+	);
+}
+
+/** Saved when the field loses focus or on Enter. */
+function PriorityInput({ worker, disabled, onSave }: { worker: Worker; disabled: boolean; onSave: (priority: number) => void }) {
+	const [text, setText] = useState<string | null>(null);
+
+	function commit() {
+		if (text === null) return;
+		const value = Number(text);
+		setText(null);
+		if (text.trim() !== '' && Number.isInteger(value) && value !== worker.priority) onSave(value);
+	}
+
+	return (
+		<label title="A free worker with a higher priority gets builds first. Workers of the same priority share the load.">
+			Priority{' '}
+			<input
+				type="number"
+				min={-1000}
+				max={1000}
+				step={1}
+				style={{ width: '5em' }}
+				disabled={disabled}
+				value={text ?? String(worker.priority)}
+				onChange={(e) => setText(e.target.value)}
+				onBlur={commit}
+				onKeyDown={(e) => {
+					if (e.key === 'Enter') commit();
+				}}
+			/>
+		</label>
 	);
 }
 
@@ -136,6 +174,11 @@ export function Workers() {
 							now={now}
 							actions={
 								<>
+									<PriorityInput
+										worker={worker}
+										disabled={busy}
+										onSave={(priority) => void act(() => api.patch(`/api/admin/workers/${worker.id}`, { priority }))}
+									/>
 									<button
 										type="button"
 										className="btn btn-small"

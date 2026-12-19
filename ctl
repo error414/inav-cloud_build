@@ -24,7 +24,10 @@ Usage: ./ctl <command> [arguments]
   psql              Postgres console
   sh <service>      shell in a container
   urls              prints the service URLs
-  worker            starts a build worker on this machine (Ctrl+C stops)
+  worker [-e file]  starts a build worker on this machine (Ctrl+C stops); with -e
+                    (e.g. -e .env.worker) it reads that file and not .env
+  worker [-e file] free-images
+                    deletes the build images on this machine that no active release needs
   worker-add <name>  creates a worker and prints its token (for another machine)
 
 Optional services (Adminer, test S3) are enabled in .env via COMPOSE_PROFILES.
@@ -186,15 +189,68 @@ case "$command" in
 		cmd_urls
 		;;
 	worker)
-		need_env
-		if [[ -z "$(env_get WORKER_TOKEN)" ]]; then
-			name="$(hostname | tr -c 'A-Za-z0-9._\n-' '-')"
-			echo "WORKER_TOKEN is missing in .env, creating worker \"$name\"…"
-			token="$(create_worker_token "$name")"
-			env_set WORKER_TOKEN "$token"
+		# ./ctl worker [-e env-file] [free-images]
+		# With -e the worker reads only that file and .env is left alone: a worker on this machine
+		# for an API elsewhere. Its token comes from ./ctl worker-add there.
+		env_file=""
+		action="run"
+		while [[ $# -gt 0 ]]; do
+			case "$1" in
+				-e | --env-file)
+					if [[ $# -lt 2 ]]; then
+						echo "$1 needs a file, e.g. ./ctl worker -e .env.worker" >&2
+						exit 1
+					fi
+					env_file="$2"
+					shift 2
+					;;
+				free-images)
+					action="free-images"
+					shift
+					;;
+				*)
+					# The older form without -e: ./ctl worker .env.worker
+					if [[ -z "$env_file" && -f "$1" ]]; then
+						env_file="$1"
+						shift
+					else
+						echo "Unknown argument: $1" >&2
+						echo "Usage: ./ctl worker [-e env-file] [free-images]" >&2
+						exit 1
+					fi
+					;;
+			esac
+		done
+		if [[ -n "$env_file" ]]; then
+			if [[ ! -f "$env_file" ]]; then
+				echo "$env_file does not exist." >&2
+				exit 1
+			fi
+			if ! grep -qE '^WORKER_TOKEN=.+' "$env_file"; then
+				echo "WORKER_TOKEN is missing in $env_file. Create it on the machine with the API: ./ctl worker-add <name>" >&2
+				exit 1
+			fi
+			export WORKER_ENV_FILE="$env_file"
+		else
+			need_env
+			if [[ -z "$(env_get WORKER_TOKEN)" ]]; then
+				if [[ "$action" != "run" ]]; then
+					echo "WORKER_TOKEN is missing in .env." >&2
+					exit 1
+				fi
+				name="$(hostname | tr -c 'A-Za-z0-9._\n-' '-')"
+				echo "WORKER_TOKEN is missing in .env, creating worker \"$name\"…"
+				token="$(create_worker_token "$name")"
+				env_set WORKER_TOKEN "$token"
+			fi
 		fi
 		[[ -d node_modules ]] || npm ci
 		npm run build --workspace @inav-cloud-build/worker
+		if [[ "$action" == "free-images" ]]; then
+			# Asks the API for the active releases and deletes the build images of everything else.
+			# The worker itself may keep running.
+			exec node apps/worker/dist/free-images.js
+		fi
 		exec node apps/worker/dist/index.js
 		;;
 	worker-add)

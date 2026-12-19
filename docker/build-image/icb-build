@@ -13,14 +13,27 @@ case "$TARGET" in
 esac
 
 # Build tags of the job (ICB_TAGS, separated by spaces) become -D<TAG> for the compiler.
+# A tag is a macro name, or NAME=VALUE for a macro with a value (a number tag, CLOUD_HASH).
 # They go into the response file that cloud-build.cmake put on every compile command.
 DEFINES=/home/builder/icb-defines.rsp
 : > "$DEFINES"
 for tag in ${ICB_TAGS:-}; do
-	case "$tag" in
-		[!A-Za-z_]* | *[!A-Za-z0-9_]*)
-			echo "Invalid build tag: $tag (letters, digits and underscores only, not starting with a digit)" >&2
+	name="${tag%%=*}"
+	case "$name" in
+		"" | [!A-Za-z_]* | *[!A-Za-z0-9_]*)
+			echo "Invalid build tag: $tag (the name takes letters, digits and underscores, not starting with a digit)" >&2
 			exit 2
+			;;
+	esac
+	case "$tag" in
+		*=*)
+			value="${tag#*=}"
+			case "$value" in
+				"" | - | -*[!A-Za-z0-9_]* | [!A-Za-z0-9_-]* | ?*[!A-Za-z0-9_]*)
+					echo "Invalid build tag: $tag (the value takes letters, digits and underscores, or a whole number)" >&2
+					exit 2
+					;;
+			esac
 			;;
 	esac
 	echo "-D$tag" >> "$DEFINES"

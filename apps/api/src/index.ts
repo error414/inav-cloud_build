@@ -14,13 +14,12 @@ try {
 	if (applied.length > 0) {
 		app.log.info({ applied }, 'migrations applied');
 	}
-	if (config.env === 'dev') {
-		// The test S3 starts empty; in production the bucket is created manually.
-		try {
-			if (await ensureBucket()) app.log.info({ bucket: config.s3.bucket }, 'S3 bucket created');
-		} catch (err) {
-			app.log.warn(err, 'S3 is unavailable, could not verify the bucket');
-		}
+	// The bucket is created when missing, in dev and in production alike. Without it
+	// every build fails on upload, so a failure here is logged as an error.
+	try {
+		if (await ensureBucket()) app.log.info({ bucket: config.s3.bucket }, 'S3 bucket created');
+	} catch (err) {
+		app.log.error({ err, bucket: config.s3.bucket }, 'S3 bucket is missing and could not be created');
 	}
 	await app.listen({ host: config.host, port: config.port });
 } catch (err) {

@@ -47,6 +47,7 @@ const SECTIONS: Array<{ title: string; fields: Field[] }> = [
 		fields: [
 			{ group: 'workers', key: 'heartbeatSeconds', label: 'Heartbeat interval', hint: 'How often a worker reports in.', unit: 's', min: 1 },
 			{ group: 'workers', key: 'offlineAfterSeconds', label: 'Lost after', hint: 'After this much silence the worker is considered lost and its builds return to the queue.', unit: 's', min: 5 },
+			{ group: 'workers', key: 'preferWaitSeconds', label: 'Wait for the preferred worker', hint: 'A job goes first to a free worker with a higher priority, then to the one with fewer running builds. After this time any worker may take it. 0 = no preference.', unit: 's', min: 0 },
 		],
 	},
 ];

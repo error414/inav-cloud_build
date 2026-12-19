@@ -1,4 +1,5 @@
 import {
+	type BucketLocationConstraint,
 	CreateBucketCommand,
 	DeleteObjectCommand,
 	GetObjectCommand,
@@ -34,13 +35,25 @@ export const s3 = client(config.s3.endpoint);
 // against the address under which S3 is visible from outside.
 const publicS3 = client(config.s3.publicEndpoint);
 
-/** In dev, creates the bucket if it is missing. In production the bucket is created manually. */
+/** Creates the bucket if it is missing. Returns true when it was created. */
 export async function ensureBucket(): Promise<boolean> {
 	try {
 		await s3.send(new HeadBucketCommand({ Bucket: config.s3.bucket }));
 		return false;
-	} catch {
-		await s3.send(new CreateBucketCommand({ Bucket: config.s3.bucket }));
+	} catch (err) {
+		// Only a missing bucket is created; denied access or an unreachable storage is reported as is.
+		const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+		if (status !== 404) throw err;
+		await s3.send(
+			new CreateBucketCommand({
+				Bucket: config.s3.bucket,
+				// AWS requires the region to be named for every region except us-east-1.
+				CreateBucketConfiguration:
+					config.s3.region === 'us-east-1'
+						? undefined
+						: { LocationConstraint: config.s3.region as BucketLocationConstraint },
+			}),
+		);
 		return true;
 	}
 }

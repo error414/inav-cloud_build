@@ -13,6 +13,7 @@ import { adminRoutes } from './routes/admin.js';
 import { adminCatalogRoutes } from './routes/adminCatalog.js';
 import { adminStatsRoutes } from './routes/adminStats.js';
 import { adminStorageRoutes } from './routes/adminStorage.js';
+import { adminUsersRoutes } from './routes/adminUsers.js';
 import { publicRoutes } from './routes/public.js';
 import { workerRoutes } from './routes/worker.js';
 
@@ -67,7 +68,7 @@ export async function buildApp(): Promise<FastifyInstance> {
 		routePrefix: '/api/docs',
 		uiHooks: {
 			preHandler: async (request, reply) => {
-				if (currentAdmin(request)) return;
+				if (await currentAdmin(request)) return;
 				if (request.method === 'GET' && request.headers.accept?.includes('text/html')) {
 					return reply.redirect('/admin/', 302);
 				}
@@ -104,6 +105,7 @@ export async function buildApp(): Promise<FastifyInstance> {
 	await app.register(adminCatalogRoutes);
 	await app.register(adminStorageRoutes);
 	await app.register(adminStatsRoutes);
+	await app.register(adminUsersRoutes);
 	await app.register(workerRoutes);
 
 	attachLive(app);

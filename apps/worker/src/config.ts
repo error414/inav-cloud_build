@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,7 +9,14 @@ import { fileURLToPath } from 'node:url';
 /** Repository root (apps/worker/{src,dist}/config → ../../..). */
 export const ROOT_DIR = fileURLToPath(new URL('../../../', import.meta.url));
 
-const envFile = resolve(ROOT_DIR, '.env');
+// WORKER_ENV_FILE picks another file (relative to the repository root), e.g. .env.worker for a worker
+// that serves a remote API from a machine whose .env belongs to a local stack.
+const envFileName = process.env.WORKER_ENV_FILE || '.env';
+const envFile = resolve(ROOT_DIR, envFileName);
+if (envFileName !== '.env' && !existsSync(envFile)) {
+	console.error(`WORKER_ENV_FILE points to ${envFile}, which does not exist.`);
+	process.exit(1);
+}
 if (existsSync(envFile)) {
 	// Variables set in the environment take precedence over the file.
 	process.loadEnvFile(envFile);
@@ -23,7 +30,7 @@ function optional(name: string, fallback: string): string {
 function required(name: string): string {
 	const value = optional(name, '');
 	if (value === '') {
-		console.error(`${name} is missing in .env. Create a worker token with ./ctl worker-add <name>.`);
+		console.error(`${name} is missing in ${envFileName}. Create a worker token with ./ctl worker-add <name>.`);
 		process.exit(1);
 	}
 	return value;
@@ -32,7 +39,7 @@ function required(name: string): string {
 function int(name: string, fallback: number): number {
 	const value = Number.parseInt(optional(name, String(fallback)), 10);
 	if (Number.isNaN(value)) {
-		console.error(`${name} in .env is not a number`);
+		console.error(`${name} in ${envFileName} is not a number`);
 		process.exit(1);
 	}
 	return value;
@@ -55,4 +62,6 @@ export const config = {
 	dev: optional('APP_ENV', 'prod') === 'dev',
 	workDir: resolve(ROOT_DIR, optional('WORKER_WORK_DIR', 'var/worker')),
 	buildImageDir: resolve(ROOT_DIR, 'docker/build-image'),
+	/** Lock files shared by all workers on this machine (one Docker), so it is outside the work directory. */
+	lockDir: resolve(optional('WORKER_LOCK_DIR', resolve(tmpdir(), 'icb-worker-locks'))),
 } as const;

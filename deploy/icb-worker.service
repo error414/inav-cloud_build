@@ -1,0 +1,28 @@
+# INAV Cloud Build – systemd unit of a build worker (Ubuntu and other systemd distributions).
+# Install: see "Worker jako služba" in docs/PLAN.md.
+# Adjust the paths, the user and the env file to this machine before copying it to /etc/systemd/system/.
+
+[Unit]
+Description=INAV Cloud Build worker
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+# The user must be in the docker group and own the repository (the worker writes to var/ and dist/).
+User=error414
+Group=error414
+WorkingDirectory=/home/error414/inav-cloud_build
+# Builds the worker and starts it in the foreground with the settings from .env.worker.
+ExecStart=/home/error414/inav-cloud_build/ctl worker -e .env.worker
+# systemd does not read .bashrc: when Node comes from nvm, point PATH to it.
+#Environment=PATH=/home/error414/.nvm/versions/node/v22.12.0/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=10
+# On SIGTERM the worker waits up to 30 s for running builds, then signs off from the API.
+TimeoutStopSec=60
+# SIGTERM goes to the worker only, not to its children (docker run); it stops those itself.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

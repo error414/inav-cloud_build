@@ -2,20 +2,22 @@ import type { FastifyPluginAsyncTypebox, TypeBoxTypeProvider } from '@fastify/ty
 import { Type, type TSchema } from 'typebox';
 import {
 	SESSION_COOKIE,
-	checkCredentials,
+	authenticate,
 	clearLoginFailures,
 	createSessionToken,
 	currentAdmin,
 	loginLockedSeconds,
 	recordLoginFailure,
 	requireAdmin,
+	revokeSessionToken,
 } from '../auth.js';
 import { config } from '../config.js';
 import { pool, transaction } from '../db.js';
 import { ErrorSchema, HttpError } from '../errors.js';
 import { CatalogSchema, ImportSummarySchema, exportCatalog, importCatalog } from '../services/importer.js';
 import { purgeCache, runCleanup, storageStats } from '../services/cleanup.js';
-import { cancelJob, createWorker, deleteWorker, listWorkers, setWorkerPaused } from '../services/workers.js';
+import { recordLogin } from '../services/users.js';
+import { cancelJob, createWorker, deleteWorker, getImageLog, listWorkers, updateWorker } from '../services/workers.js';
 import { notifyChanged } from '../events.js';
 import { SettingsSchema, getSettings, saveSettings } from '../settings.js';
 import { JobSchema } from './public.js';
@@ -32,6 +34,7 @@ const WorkerSchema = Type.Object({
 		description: 'new = has not connected yet',
 	}),
 	paused: Type.Boolean(),
+	priority: Type.Integer({ description: 'A free worker with a higher priority gets jobs first' }),
 	accepting: Type.Boolean({ description: 'false = the worker itself is not taking jobs (the reason is in note)' }),
 	note: Nullable(Type.String()),
 	hostname: Nullable(Type.String()),
@@ -77,19 +80,28 @@ export const adminRoutes: FastifyPluginAsyncTypebox = async (app) => {
 				});
 			}
 			const { user, password } = request.body;
-			if (!checkCredentials(user, password)) {
+			const result = await authenticate(user, password);
+			await recordLogin({
+				username: result.ok ? result.user : user,
+				ip: request.ip,
+				userAgent: request.headers['user-agent'],
+				failure: result.ok ? null : result.reason,
+			});
+			if (!result.ok) {
 				recordLoginFailure(request.ip);
+				// Said only to someone who knows the password.
+				if (result.reason === 'expired') throw new HttpError(401, 'This account has expired');
 				throw new HttpError(401, 'Wrong user name or password');
 			}
 			clearLoginFailures(request.ip);
-			reply.setCookie(SESSION_COOKIE, createSessionToken(user), {
+			reply.setCookie(SESSION_COOKIE, createSessionToken(result.user, result.key), {
 				path: '/',
 				httpOnly: true,
 				sameSite: 'strict',
 				secure: request.protocol === 'https',
 				maxAge: config.admin.sessionHours * 3600,
 			});
-			return { user };
+			return { user: result.user };
 		},
 	);
 
@@ -102,7 +114,9 @@ export const adminRoutes: FastifyPluginAsyncTypebox = async (app) => {
 				response: { 204: Type.Null() },
 			},
 		},
-		async (_request, reply) => {
+		async (request, reply) => {
+			const token = request.cookies[SESSION_COOKIE];
+			if (token) revokeSessionToken(token);
 			reply.clearCookie(SESSION_COOKIE, { path: '/' });
 			return reply.code(204).send(null);
 		},
@@ -119,7 +133,7 @@ export const adminRoutes: FastifyPluginAsyncTypebox = async (app) => {
 			},
 		},
 		async (request) => {
-			const user = currentAdmin(request);
+			const user = await currentAdmin(request);
 			if (!user) throw new HttpError(401, 'Sign in required');
 			return { user };
 		},
@@ -316,17 +330,24 @@ export const adminRoutes: FastifyPluginAsyncTypebox = async (app) => {
 			'/api/admin/workers/:id',
 			{
 				schema: {
-					summary: 'Pause or resume a worker',
-					description: 'A paused worker finishes its running builds and takes no more.',
+					summary: 'Pause or resume a worker, set its priority',
+					description:
+						'A paused worker finishes its running builds and takes no more. A free worker with a higher priority gets jobs first; workers of the same priority share the load.',
 					tags: ['admin'],
 					security: SECURITY,
 					params: IdParams,
-					body: Type.Object({ paused: Type.Boolean() }),
+					body: Type.Object(
+						{
+							paused: Type.Optional(Type.Boolean()),
+							priority: Type.Optional(Type.Integer({ minimum: -1000, maximum: 1000 })),
+						},
+						{ minProperties: 1 },
+					),
 					response: { 204: Type.Null(), 401: ErrorSchema, 404: ErrorSchema },
 				},
 			},
 			async (request, reply) => {
-				if (!(await setWorkerPaused(request.params.id, request.body.paused))) {
+				if (!(await updateWorker(request.params.id, request.body))) {
 					throw new HttpError(404, 'Worker does not exist');
 				}
 				notifyChanged();
@@ -351,6 +372,31 @@ export const adminRoutes: FastifyPluginAsyncTypebox = async (app) => {
 				notifyChanged();
 				return reply.code(204).send(null);
 			},
+		);
+
+		secured.get(
+			'/api/admin/workers/:id/image-log',
+			{
+				schema: {
+					summary: 'Last build image preparation log of a worker',
+					description:
+						'Output of the build image the worker prepared outside a job. Further chunks arrive live over socket.io ' +
+						'(chunks with a number greater than lastSeq; the chunk number 1 starts a new log).',
+					tags: ['admin'],
+					security: SECURITY,
+					params: IdParams,
+					response: {
+						200: Type.Object({
+							text: Type.String(),
+							lastSeq: Type.Integer(),
+							startedAt: Nullable(Type.String({ format: 'date-time' })),
+							updatedAt: Nullable(Type.String({ format: 'date-time' })),
+						}),
+						401: ErrorSchema,
+					},
+				},
+			},
+			async (request) => getImageLog(request.params.id),
 		);
 
 		// --- Jobs -----------------------------------------------------------

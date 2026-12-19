@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { cloud, errorMessage, type Group, type Release, type Tag } from '../api';
-import { isOffered, offeredKeys, settle, violations } from '../selection';
+import { isOffered, offeredKeys, rangeText, settle, valueProblem, violations, type Selection } from '@inav-cloud-build/selection';
 import { dateTime } from '../format';
 import { lastChoice, recentJobs, rememberChoice, rememberJob } from '../storage';
 
@@ -11,6 +11,21 @@ const SEARCH_FROM = 10;
 const VERSION_CHIPS = 6;
 // The summary names only the first few features; the rest is a count.
 const SUMMARY_TAGS = 6;
+
+const NOTHING: Selection = { selected: new Set(), picked: new Set(), requiredBy: new Map() };
+
+/** Number tag → the text the user typed into its field. A tag not in here has its own number. */
+type Numbers = Readonly<Record<string, string>>;
+
+/** The number a tag is built with, or null while the typed text is not a whole number. */
+function numberOf(tag: Tag, numbers: Numbers): number | null {
+	const text = numbers[tag.key]?.trim();
+	if (text === undefined) return tag.value;
+	return /^-?[0-9]+$/.test(text) ? Number(text) : null;
+}
+
+/** A tag whose number the user can see and change. */
+const hasNumber = (tag: Tag) => tag.type === 'int' && tag.visible !== 'never';
 
 export function Home() {
 	const navigate = useNavigate();
@@ -22,7 +37,11 @@ export function Home() {
 	const [target, setTarget] = useState('');
 	const [query, setQuery] = useState('');
 	const [groups, setGroups] = useState<Group[] | null>(null);
-	const [selected, setSelected] = useState<Set<string>>(new Set());
+	// What the user picked, and with it what is really built (see Selection).
+	const [selection, setSelection] = useState<Selection>(NOTHING);
+	const selected = selection.selected;
+	// Numbers of the number tags; kept apart from the selection, which they never change.
+	const [numbers, setNumbers] = useState<Numbers>({});
 	const [error, setError] = useState<string | null>(null);
 	const [submitting, setSubmitting] = useState(false);
 
@@ -76,7 +95,8 @@ export function Home() {
 			.then((info) => {
 				if (cancelled) return;
 				setGroups(info.groups);
-				setSelected(defaultSelection(info.groups));
+				setSelection(defaultSelection(info.groups));
+				setNumbers({});
 				setError(null);
 			})
 			.catch((err: unknown) => !cancelled && setError(errorMessage(err)));
@@ -90,34 +110,49 @@ export function Home() {
 		return (targets ?? []).filter((name) => name.toUpperCase().includes(needle));
 	}, [targets, query]);
 
-	// What the form shows: per group only the tags that can be picked right now. A hidden tag
-	// (visible: never) and a dependent tag whose condition is not met are not listed at all.
+	// What the form shows: per group the tags the user can see. A hidden tag (visible: never)
+	// is not listed at all; a dependent tag whose condition is not met is listed, but cannot
+	// be picked and says what it needs.
 	const shown = useMemo(
 		() =>
 			(groups ?? [])
-				.map((group) => ({ group, tags: group.tags.filter((tag) => isOffered(tag, selected)) }))
+				.map((group) => ({ group, tags: group.tags.filter((tag) => tag.visible !== 'never') }))
 				.filter((entry) => entry.tags.length > 0),
-		[groups, selected],
+		[groups],
 	);
-	const problems = useMemo(() => violations(groups ?? [], selected), [groups, selected]);
 	const descriptions = useMemo(
 		() => new Map((groups ?? []).flatMap((g) => g.tags).map((t) => [t.key, t.description || t.key])),
 		[groups],
 	);
+	const problems = useMemo(() => {
+		const label = (key: string) => descriptions.get(key) ?? key;
+		// A number counts only while its tag is built; the server ignores the others too.
+		const wrongNumbers = (groups ?? [])
+			.flatMap((g) => g.tags)
+			.filter((tag) => hasNumber(tag) && selected.has(tag.key))
+			.map((tag) => valueProblem(tag, numberOf(tag, numbers) ?? Number.NaN, label(tag.key)))
+			.filter((problem) => problem !== null);
+		return [...violations(groups ?? [], selected, label), ...wrongNumbers];
+	}, [groups, selected, descriptions, numbers]);
 
 	const defaults = useMemo(() => defaultSelection(groups ?? []), [groups]);
-	const isDefault = defaults.size === selected.size && [...defaults].every((key) => selected.has(key));
+	const isDefault =
+		defaults.selected.size === selected.size &&
+		[...defaults.selected].every((key) => selected.has(key)) &&
+		(groups ?? []).flatMap((g) => g.tags).every((tag) => !hasNumber(tag) || numberOf(tag, numbers) === tag.value);
 	const recent = useMemo(recentJobs, []);
 
 	/** Applies a change of the selection; tags that appear with it take their default. */
 	function change(update: (next: Set<string>) => void) {
 		if (!groups) return;
-		const next = new Set(selected);
+		const next = new Set(selection.picked);
 		update(next);
-		setSelected(settle(groups, next, offeredKeys(groups, selected)));
+		setSelection(settle(groups, next, offeredKeys(groups, selected)));
 	}
 
 	function toggle(key: string) {
+		// A tag another one requires stays selected; its own state is kept for later.
+		if (selection.requiredBy.has(key)) return;
 		change((next) => {
 			if (!next.delete(key)) next.add(key);
 		});
@@ -136,7 +171,13 @@ export function Home() {
 		setSubmitting(true);
 		setError(null);
 		try {
-			const job = await cloud.createJob(release, target, [...selected]);
+			// A number tag goes with its number ("KEY=5"); a hidden one is built with its own anyway.
+			const tags = new Map(groups.flatMap((g) => g.tags).map((tag) => [tag.key, tag]));
+			const items = [...selected].map((key) => {
+				const tag = tags.get(key);
+				return tag && hasNumber(tag) ? `${key}=${numberOf(tag, numbers)}` : key;
+			});
+			const job = await cloud.createJob(release, target, items);
 			rememberChoice(release, target);
 			rememberJob({ id: job.id, release: job.release, target: job.target, createdAt: job.createdAt });
 			navigate(`/jobs/${job.id}`);
@@ -153,7 +194,7 @@ export function Home() {
 		return <div className="card">No firmware version is available yet.</div>;
 	}
 
-	const shownTags = shown.flatMap((entry) => entry.tags);
+	const shownTags = shown.flatMap((entry) => entry.tags).filter((tag) => isOffered(tag, selected));
 	const selectedTags = shownTags.filter((t) => selected.has(t.key));
 	const ready = Boolean(target) && groups !== null;
 
@@ -260,7 +301,14 @@ export function Home() {
 								</span>
 							)}
 							{groups !== null && !isDefault && (
-								<button type="button" className="btn-text" onClick={() => setSelected(defaults)}>
+								<button
+								type="button"
+								className="btn-text"
+								onClick={() => {
+									setSelection(defaults);
+									setNumbers({});
+								}}
+							>
 									Reset to defaults
 								</button>
 							)}
@@ -279,7 +327,10 @@ export function Home() {
 										group={group}
 										tags={tags}
 										selected={selected}
+										requiredBy={selection.requiredBy}
 										descriptions={descriptions}
+										numbers={numbers}
+										onNumber={(key, text) => setNumbers((current) => ({ ...current, [key]: text }))}
 										onToggle={toggle}
 										onChoose={(key) => choose(tags, key)}
 									/>
@@ -310,8 +361,9 @@ export function Home() {
 										{selectedTags.slice(0, SUMMARY_TAGS).map((tag) => (
 											<span key={tag.key} className="chip chip-static" title={tag.key}>
 												{tag.description || tag.key}
+												{hasNumber(tag) && `: ${numberOf(tag, numbers) ?? '?'}`}
 											</span>
-										))}
+											))}
 										{selectedTags.length > SUMMARY_TAGS && (
 											<span className="chip chip-static">+{selectedTags.length - SUMMARY_TAGS} more</span>
 										)}
@@ -367,7 +419,7 @@ export function Home() {
 }
 
 /** The selection a target starts with: its default tags, made to fit the rules of the groups. */
-function defaultSelection(groups: Group[]): Set<string> {
+function defaultSelection(groups: Group[]): Selection {
 	return settle(
 		groups,
 		groups.flatMap((g) => g.tags).filter((t) => t.default).map((t) => t.key),
@@ -385,27 +437,68 @@ function GroupBox({
 	group,
 	tags,
 	selected,
+	requiredBy,
 	descriptions,
+	numbers,
+	onNumber,
 	onToggle,
 	onChoose,
 }: {
 	group: Group;
-	/** The tags of the group that can be picked right now. */
+	/** The tags of the group the user can see. */
 	tags: Tag[];
 	selected: ReadonlySet<string>;
+	/** Tag → the selected tags that require it; such a tag cannot be deselected. */
+	requiredBy: ReadonlyMap<string, string[]>;
 	descriptions: ReadonlyMap<string, string>;
+	numbers: Numbers;
+	onNumber: (key: string, text: string) => void;
 	onToggle: (key: string) => void;
 	onChoose: (key: string) => void;
 }) {
-	const count = tags.filter((tag) => selected.has(tag.key)).length;
-	const missing = group.selection === 'at_least_one' && count === 0;
+	const offered = tags.filter((tag) => isOffered(tag, selected));
+	const count = offered.filter((tag) => selected.has(tag.key)).length;
+	const missing = group.selection === 'at_least_one' && offered.length > 0 && count === 0;
 	const hint = RULE_HINT[group.selection];
+	const names = (keys: string[], word: string) => keys.map((key) => descriptions.get(key) ?? key).join(word);
 
-	/** Why a dependent tag is on screen: the selected tags it came with. */
-	const reason = (tag: Tag): string | null => {
-		if (tag.visible !== 'depends') return null;
-		const met = tag.dependsOn.filter((key) => selected.has(key)).map((key) => descriptions.get(key) ?? key);
-		return met.length > 0 ? `Available with ${met.join(', ')}` : null;
+	/** Why a tag is on screen, locked or out of reach: the tags it is tied to. */
+	const reasons = (tag: Tag): string[] => {
+		const lines: string[] = [];
+		const by = requiredBy.get(tag.key);
+		if (by) lines.push(`Required by ${names(by, ', ')}`);
+		if (tag.visible === 'depends') {
+			const met = tag.dependsOn.filter((key) => selected.has(key));
+			lines.push(`Available with ${met.length > 0 ? names(met, ', ') : names(tag.dependsOn, ' or ')}`);
+		}
+		if (tag.requires.length > 0) lines.push(`Requires ${names(tag.requires, ', ')}`);
+		if (hasNumber(tag) && rangeText(tag)) lines.push(`Whole number ${rangeText(tag)}`);
+		return lines;
+	};
+
+	/**
+	 * The number of a number tag. It can be changed whenever the tag is built, also while
+	 * another tag requires the tag: that locks the check box, not the number.
+	 */
+	const numberField = (tag: Tag) => {
+		if (!hasNumber(tag)) return null;
+		const number = numberOf(tag, numbers);
+		const active = selected.has(tag.key) && isOffered(tag, selected);
+		const wrong = active && (number === null || valueProblem(tag, number) !== null);
+		return (
+			<input
+				type="number"
+				className={wrong ? 'tag-number invalid' : 'tag-number'}
+				step={1}
+				min={tag.min ?? undefined}
+				max={tag.max ?? undefined}
+				value={numbers[tag.key] ?? String(tag.value ?? '')}
+				disabled={!active}
+				onChange={(e) => onNumber(tag.key, e.target.value)}
+				aria-label={`Value of ${tag.description || tag.key}`}
+				aria-invalid={wrong}
+			/>
+		);
 	};
 
 	return (
@@ -416,18 +509,44 @@ function GroupBox({
 			</legend>
 			{group.description && <p className="group-description muted small">{group.description}</p>}
 			{group.selection === 'only_one' ? (
-				<OnlyOne group={group} tags={tags} selected={selected} onChoose={onChoose} reason={reason} />
+				<OnlyOne
+					group={group}
+					tags={tags}
+					selected={selected}
+					requiredBy={requiredBy}
+					descriptions={descriptions}
+					onChoose={onChoose}
+					reasons={reasons}
+					numberField={numberField}
+				/>
 			) : (
-				tags.map((tag) => (
-					<label key={tag.key} className={tag.visible === 'depends' ? 'tag tag-dependent' : 'tag'}>
-						<input type="checkbox" checked={selected.has(tag.key)} onChange={() => onToggle(tag.key)} />
-						<span className="tag-text">
-							{tag.description || tag.key}
-							{tag.description && <code>{tag.key}</code>}
-							{reason(tag) && <span className="tag-reason">{reason(tag)}</span>}
-						</span>
-					</label>
-				))
+				tags.map((tag) => {
+					const available = isOffered(tag, selected);
+					const locked = requiredBy.has(tag.key);
+					const className = ['tag', tag.visible === 'depends' && 'tag-dependent', !available && 'tag-unavailable', locked && 'tag-locked']
+						.filter(Boolean)
+						.join(' ');
+					return (
+						<label key={tag.key} className={className}>
+							<input
+								type="checkbox"
+								checked={selected.has(tag.key)}
+								disabled={locked || !available}
+								onChange={() => onToggle(tag.key)}
+							/>
+							<span className="tag-text">
+								{tag.description || tag.key}
+								{tag.description && <code>{tag.key}</code>}
+								{reasons(tag).map((line) => (
+									<span key={line} className="tag-reason">
+										{line}
+									</span>
+								))}
+							</span>
+							{numberField(tag)}
+						</label>
+						);
+						})
 			)}
 		</fieldset>
 	);
@@ -437,34 +556,56 @@ function OnlyOne({
 	group,
 	tags,
 	selected,
+	requiredBy,
+	descriptions,
 	onChoose,
-	reason,
+	reasons,
+	numberField,
 }: {
 	group: Group;
 	tags: Tag[];
 	selected: ReadonlySet<string>;
+	requiredBy: ReadonlyMap<string, string[]>;
+	descriptions: ReadonlyMap<string, string>;
 	onChoose: (key: string) => void;
-	reason: (tag: Tag) => string | null;
+	reasons: (tag: Tag) => string[];
+	numberField: (tag: Tag) => ReactNode;
 }) {
-	const current = tags.find((tag) => selected.has(tag.key));
+	const current = tags.find((tag) => selected.has(tag.key) && isOffered(tag, selected));
 	return (
 		<div className="tag-select">
-			<select aria-label={group.name} value={current?.key ?? ''} onChange={(e) => onChoose(e.target.value)}>
+			{/* A required choice cannot be changed here; the reason is below. */}
+			<select
+				aria-label={group.name}
+				value={current?.key ?? ''}
+				disabled={current !== undefined && requiredBy.has(current.key)}
+				onChange={(e) => onChoose(e.target.value)}
+			>
 				{!current && (
 					<option value="" disabled>
 						Select…
 					</option>
 				)}
-				{tags.map((tag) => (
-					<option key={tag.key} value={tag.key}>
-						{tag.description || tag.key}
-					</option>
-				))}
+				{tags.map((tag) => {
+					const available = isOffered(tag, selected);
+					const needs = tag.dependsOn.map((key) => descriptions.get(key) ?? key).join(' or ');
+					return (
+						<option key={tag.key} value={tag.key} disabled={!available}>
+							{tag.description || tag.key}
+							{!available && ` (available with ${needs})`}
+						</option>
+					);
+				})}
 			</select>
+			{current && numberField(current)}
 			{current && (
 				<span className="tag-text">
 					<code>{current.key}</code>
-					{reason(current) && <span className="tag-reason">{reason(current)}</span>}
+					{reasons(current).map((line) => (
+						<span key={line} className="tag-reason">
+							{line}
+						</span>
+					))}
 				</span>
 			)}
 		</div>

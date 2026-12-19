@@ -9,7 +9,11 @@ COPY apps/admin/package.json apps/admin/
 COPY apps/api/package.json apps/api/
 COPY apps/client/package.json apps/client/
 COPY apps/worker/package.json apps/worker/
+COPY packages/selection/package.json packages/selection/
 RUN npm ci --workspace @inav-cloud-build/admin
+# The shared rules of compile tags; the app imports its compiled form.
+COPY packages/selection/ packages/selection/
+RUN npm run build --workspace @inav-cloud-build/selection
 
 FROM deps AS dev
 WORKDIR /app/apps/admin

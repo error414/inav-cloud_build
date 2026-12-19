@@ -141,6 +141,8 @@ export async function runCleanup(options: { sweepOrphans?: boolean } = {}): Prom
 			await cleanArtifacts(client, result);
 			await cleanLogs(client, result, settings.artifacts.retentionHours, settings.artifacts.failedLogRetentionHours);
 			await cleanJobs(client, result, settings.artifacts.jobHistoryHours);
+			// The sign-in log of the admin UI is kept for half a year.
+			await client.query("DELETE FROM login_log WHERE at < now() - interval '180 days'");
 			if (options.sweepOrphans || Date.now() - lastOrphanSweep > ORPHAN_SWEEP_INTERVAL_MS) {
 				await cleanOrphans(client, result);
 				lastOrphanSweep = Date.now();

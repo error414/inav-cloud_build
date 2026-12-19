@@ -28,6 +28,21 @@ export function JobPage() {
 		setLogArchived(false);
 		setMissing(false);
 
+		// The server drops the live chunks when the job finishes, so the last ones (with the
+		// compiler error) usually never arrive by polling. The whole log replaces what did.
+		async function loadWholeLog() {
+			for (let attempt = 1; attempt <= 3 && !cancelled; attempt++) {
+				try {
+					const { text } = await cloud.logText(id);
+					if (!cancelled && text !== '') setLog(text);
+					return;
+				} catch {
+					// The part received so far and the link to the full log stay on the page.
+					await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+				}
+			}
+		}
+
 		async function tick() {
 			try {
 				const current = await cloud.job(id);
@@ -38,7 +53,10 @@ export function JobPage() {
 				setLogArchived(part.archived);
 				if (part.chunks.length > 0) setLog((text) => text + part.chunks.map((c) => c.text).join(''));
 				setOffline(null);
-				if (current.status === 'finished') return;
+				if (current.status === 'finished') {
+					await loadWholeLog();
+					return;
+				}
 			} catch (err) {
 				if (cancelled) return;
 				if (err instanceof ApiError && (err.status === 404 || err.status === 400)) {
@@ -249,15 +267,17 @@ function LogCard(props: { jobId: string; text: string; archived: boolean; finish
 	const follow = useRef(true);
 
 	// Keeps scrolling to the end until the user scrolls up.
-	useEffect(() => {
+	function scrollToEnd() {
 		const element = pre.current;
 		if (element && follow.current) element.scrollTop = element.scrollHeight;
-	}, [props.text]);
+	}
+	useEffect(scrollToEnd, [props.text]);
 
 	if (props.text === '' && !props.archived) return null;
 
 	return (
-		<details className="card" open={props.open || undefined}>
+		// A closed log has no height to scroll, so it goes to the end when it opens.
+		<details className="card" open={props.open || undefined} onToggle={scrollToEnd}>
 			<summary>Build log</summary>
 			{props.text !== '' && (
 				<pre

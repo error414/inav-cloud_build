@@ -2,6 +2,16 @@ import { Type, type Static } from 'typebox';
 import type { Db } from '../db.js';
 import { config } from '../config.js';
 import { HttpError } from '../errors.js';
+import {
+	CODE_MAX,
+	CODE_MIN,
+	VALUE_MAX,
+	VALUE_MIN,
+	codeProblem,
+	validateLinks,
+	valueDefinitionProblem,
+	type ValueTag,
+} from '@inav-cloud-build/selection';
 import { resolveCommit } from './git.js';
 
 // JSON format of the catalog (both import and export). An example is in docs/catalog.example.json.
@@ -36,10 +46,48 @@ export const CompileWithSchema = Type.String({
 	maxLength: 2000,
 	description: 'Defines added to the compilation whenever the tag is selected, separated by commas',
 });
+export const RequiresSchema = Type.Array(TagKey, {
+	description:
+		'Tags of this release (of any group) that are selected, and cannot be deselected, while this tag is selected. ' +
+		'A target that denies one of them does not offer this tag either.',
+});
+export const RequiresIfAllowedSchema = Type.Array(TagKey, {
+	description: 'Like "requires", but a target that denies the required tag still offers this tag, without it',
+});
+export const TagTypeSchema = Type.Union([Type.Literal('switch'), Type.Literal('int')], {
+	description:
+		'switch = compiled as -D<KEY>; int = a whole number the user can change, compiled as -D<KEY>=<number>',
+});
+// One schema with two types, not a union of an integer and null: the request validator
+// coerces types, and with a union it turns null into 0 while trying the integer branch.
+// A missing limit would become the limit 0.
+const TagNumber = (description: string) =>
+	Type.Unsafe<number | null>({ type: ['integer', 'null'], minimum: VALUE_MIN, maximum: VALUE_MAX, description });
+export const TagValueSchema = TagNumber('For type = int: the number the tag starts with. null for a switch.');
+export const TagMinSchema = TagNumber('For type = int: the smallest number allowed; null = no limit');
+export const TagMaxSchema = TagNumber('For type = int: the largest number allowed; null = no limit');
+export const TagCodeSchema = Type.Unsafe<number | null>({
+	type: ['integer', 'null'],
+	minimum: CODE_MIN,
+	maximum: CODE_MAX,
+	description:
+		'A number that stands for the tag (the firmware build reads the codes of its target from the API). ' +
+		'Unique within the release; null = the tag has no code.',
+});
+export const TargetCpuSchema = Type.String({
+	maxLength: 32,
+	description: 'The processor of the board, e.g. STM32F405XG; empty = not known. Only shown in the administration.',
+});
+// Defines every build gets on its own (see docker/build-image); a tag must not define them again.
+const RESERVED_DEFINES = ['CLOUD_BUILD', 'CLOUD_HASH'];
+export const OverrideValueSchema = TagNumber('For a number tag: the number it starts with on this target; null = as in the release');
+export const OverrideMinSchema = TagNumber('For a number tag: the smallest number allowed on this target; null = as in the release');
+export const OverrideMaxSchema = TagNumber('For a number tag: the largest number allowed on this target; null = as in the release');
 export const ReleaseStatusSchema = Type.Union([Type.Literal('draft'), Type.Literal('ready'), Type.Literal('disabled')]);
 
 const TargetObject = Type.Object({
 	name: TargetName,
+	cpu: Type.Optional(TargetCpuSchema),
 	enabled: Type.Optional(Type.Boolean()),
 	tags: Type.Optional(
 		Type.Array(
@@ -51,6 +99,9 @@ const TargetObject = Type.Object({
 						description: 'Required (true or false) for an allowed tag; ignored for a denied one',
 					}),
 				),
+				value: Type.Optional(OverrideValueSchema),
+				min: Type.Optional(OverrideMinSchema),
+				max: Type.Optional(OverrideMaxSchema),
 			}),
 			{ description: 'Overrides of the release tags; a tag not listed is inherited from the release' },
 		),
@@ -66,7 +117,20 @@ const TagObject = Type.Object({
 	dependsOn: Type.Optional(
 		Type.Array(TagKey, { description: 'Tags of this release (of any group); required for visible = depends' }),
 	),
+	requires: Type.Optional(RequiresSchema),
+	requiresIfAllowed: Type.Optional(RequiresIfAllowedSchema),
+	type: Type.Optional(TagTypeSchema),
+	value: Type.Optional(TagValueSchema),
+	min: Type.Optional(TagMinSchema),
+	max: Type.Optional(TagMaxSchema),
+	code: Type.Optional(TagCodeSchema),
 });
+
+/** The number part of a tag of the file; a switch has none, whatever the file says. */
+function valueOf(tag: Static<typeof TagObject>): ValueTag {
+	if (tag.type !== 'int') return { type: 'switch', value: null, min: null, max: null };
+	return { type: 'int', value: tag.value ?? null, min: tag.min ?? null, max: tag.max ?? null };
+}
 
 const GroupObject = Type.Object({
 	name: GroupName,
@@ -108,6 +172,7 @@ export const ImportSummarySchema = Type.Object({
 			groups: Type.Integer(),
 			tags: Type.Integer(),
 			targets: Type.Integer(),
+			warnings: Type.Array(Type.String(), { description: 'Things that work, but probably not as meant' }),
 		}),
 	),
 });
@@ -156,6 +221,46 @@ export async function importCatalog(db: Db, catalog: Catalog): Promise<ImportSum
 		if (dupTargets.length > 0) {
 			throw new HttpError(400, `Release ${release.name}: target listed more than once: ${dupTargets.join(', ')}`);
 		}
+
+		const codes = codeProblem(allTags);
+		if (codes) throw new HttpError(400, `Release ${release.name}: ${codes}`);
+
+		// Requirements between the tags, the default selection and what the targets do to them.
+		// The other fields of the tags are checked below, as they are saved.
+		const links = validateLinks(
+			groups.map((group) => ({
+				name: group.name.trim(),
+				selection: group.selection ?? 'any',
+				tags: (group.tags ?? []).map((tag) => ({
+					key: tag.key,
+					default: tag.default ?? false,
+					visible: tag.visible ?? 'always',
+					dependsOn: tag.visible === 'depends' ? (tag.dependsOn ?? []) : [],
+					requires: tag.requires ?? [],
+					requiresIfAllowed: tag.requiresIfAllowed ?? [],
+					...valueOf(tag),
+				})),
+			})),
+			targets.map((target) => ({
+				name: target.name,
+				tags: (target.tags ?? [])
+					.filter((tag) => keys.has(tag.key))
+					.map((tag) => {
+						const allowed = tag.allowed ?? true;
+						// A denied tag has no number on the target, whatever the file says.
+						const number = (n: number | null | undefined) => (allowed ? (n ?? null) : null);
+						return {
+							key: tag.key,
+							allowed,
+							default: tag.default ?? null,
+							value: number(tag.value),
+							min: number(tag.min),
+							max: number(tag.max),
+						};
+					}),
+			})),
+		);
+		if (links.errors.length > 0) throw new HttpError(400, `Release ${release.name}: ${links.errors.join(' ')}`);
 
 		const upserted = await db.query<{ id: string; created: boolean; status: string; commit_sha: string | null }>(
 			`INSERT INTO releases (name, git_ref, commit_sha, status)
@@ -207,10 +312,18 @@ export async function importCatalog(db: Db, catalog: Catalog): Promise<ImportSum
 					}
 				}
 				const compileWith = parseCompileWith(tag.compileWith ?? '', where).filter((key) => key !== tag.key);
+				const reserved = [tag.key, ...compileWith].filter((key) => RESERVED_DEFINES.includes(key));
+				if (reserved.length > 0) {
+					throw new HttpError(400, `${where}: ${reserved.join(', ')} is defined for every build and cannot be used here`);
+				}
+				const number = valueOf(tag);
+				const numberProblem = valueDefinitionProblem({ key: tag.key, ...number });
+				if (numberProblem) throw new HttpError(400, `Release ${release.name}: ${numberProblem}`);
 				const tagRow = await db.query<{ id: string }>(
 					`INSERT INTO release_tags
-					   (release_id, group_id, key, description, compile_with, visible, depends_on, is_default, position)
-					 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+					   (release_id, group_id, key, description, compile_with, visible, depends_on, is_default, position,
+					    requires, requires_if_allowed, value_type, value_default, value_min, value_max, code)
+					 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id`,
 					[
 						releaseId,
 						groupRow.rows[0]!.id,
@@ -221,6 +334,13 @@ export async function importCatalog(db: Db, catalog: Catalog): Promise<ImportSum
 						dependsOn,
 						tag.default ?? false,
 						tagIndex,
+						[...new Set(tag.requires ?? [])],
+						[...new Set(tag.requiresIfAllowed ?? [])],
+						number.type,
+						number.value,
+						number.min,
+						number.max,
+						tag.code ?? null,
 					],
 				);
 				tagIds.set(tag.key, tagRow.rows[0]!.id);
@@ -239,8 +359,8 @@ export async function importCatalog(db: Db, catalog: Catalog): Promise<ImportSum
 				[target.name],
 			);
 			const releaseTarget = await db.query<{ id: string }>(
-				'INSERT INTO release_targets (release_id, target_id, enabled) VALUES ($1, $2, $3) RETURNING id',
-				[releaseId, targetRow.rows[0]!.id, target.enabled ?? true],
+				'INSERT INTO release_targets (release_id, target_id, enabled, cpu) VALUES ($1, $2, $3, $4) RETURNING id',
+				[releaseId, targetRow.rows[0]!.id, target.enabled ?? true, (target.cpu ?? '').trim()],
 			);
 			for (const tag of target.tags ?? []) {
 				const tagId = tagIds.get(tag.key);
@@ -251,9 +371,20 @@ export async function importCatalog(db: Db, catalog: Catalog): Promise<ImportSum
 				if (allowed && typeof tag.default !== 'boolean') {
 					throw new HttpError(400, `${where}: tag "${tag.key}" needs "default": true or false (or "allowed": false)`);
 				}
+				const number = (n: number | null | undefined) => (allowed ? (n ?? null) : null);
 				await db.query(
-					'INSERT INTO release_target_tags (release_target_id, tag_id, allowed, is_default) VALUES ($1, $2, $3, $4)',
-					[releaseTarget.rows[0]!.id, tagId, allowed, allowed ? tag.default : null],
+					`INSERT INTO release_target_tags
+					   (release_target_id, tag_id, allowed, is_default, value_default, value_min, value_max)
+					 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+					[
+						releaseTarget.rows[0]!.id,
+						tagId,
+						allowed,
+						allowed ? tag.default : null,
+						number(tag.value),
+						number(tag.min),
+						number(tag.max),
+					],
 				);
 			}
 		}
@@ -264,6 +395,7 @@ export async function importCatalog(db: Db, catalog: Catalog): Promise<ImportSum
 			groups: groups.length,
 			tags: allTags.length,
 			targets: targets.length,
+			warnings: links.warnings,
 		});
 	}
 
@@ -273,7 +405,9 @@ export async function importCatalog(db: Db, catalog: Catalog): Promise<ImportSum
 /**
  * Returns the catalog in a format that can be imported again.
  * `releaseId` limits the output to one release; `expanded` writes every target as
- * an object (for the admin UI editor), otherwise a target without overrides is written as just its name.
+ * an object and every tag with its number fields and code (for the admin UI editor); otherwise
+ * a target with nothing of its own is written as just its name, only a number tag has number
+ * fields and only a tag with a code has "code".
  */
 export async function exportCatalog(
 	db: Db,
@@ -308,14 +442,23 @@ export async function exportCatalog(
 		compile_with: string[];
 		visible: 'always' | 'never' | 'depends';
 		depends_on: string[];
+		requires: string[];
+		requires_if_allowed: string[];
 		is_default: boolean;
+		value_type: 'switch' | 'int';
+		value_default: number | null;
+		value_min: number | null;
+		value_max: number | null;
+		code: number | null;
 	}>(
-		`SELECT group_id, key, description, compile_with, visible, depends_on, is_default FROM release_tags
+		`SELECT group_id, key, description, compile_with, visible, depends_on, requires, requires_if_allowed, is_default,
+		        value_type, value_default, value_min, value_max, code
+		 FROM release_tags
 		 WHERE $1::bigint IS NULL OR release_id = $1 ORDER BY position, id`,
 		only,
 	);
-	const targets = await db.query<{ id: string; release_id: string; name: string; enabled: boolean }>(
-		`SELECT rt.id, rt.release_id, t.name, rt.enabled
+	const targets = await db.query<{ id: string; release_id: string; name: string; enabled: boolean; cpu: string }>(
+		`SELECT rt.id, rt.release_id, t.name, rt.enabled, rt.cpu
 		 FROM release_targets rt JOIN targets t ON t.id = rt.target_id
 		 WHERE $1::bigint IS NULL OR rt.release_id = $1 ORDER BY t.name`,
 		only,
@@ -325,13 +468,15 @@ export async function exportCatalog(
 		key: string;
 		allowed: boolean;
 		is_default: boolean | null;
+		value_default: number | null;
+		value_min: number | null;
+		value_max: number | null;
 	}>(
-		`SELECT o.release_target_id, t.key, o.allowed, o.is_default
+		`SELECT o.release_target_id, t.key, o.allowed, o.is_default, o.value_default, o.value_min, o.value_max
 		 FROM release_target_tags o JOIN release_tags t ON t.id = o.tag_id
 		 WHERE $1::bigint IS NULL OR t.release_id = $1 ORDER BY t.key`,
 		only,
 	);
-
 
 	return {
 		releases: releases.rows.map((r) => ({
@@ -354,18 +499,34 @@ export async function exportCatalog(
 							compileWith: t.compile_with.join(', '),
 							visible: t.visible,
 							dependsOn: t.depends_on,
+							requires: t.requires,
+							requiresIfAllowed: t.requires_if_allowed,
+							type: t.value_type,
+							...(options.expanded || t.value_type === 'int'
+								? { value: t.value_default, min: t.value_min, max: t.value_max }
+								: {}),
+							...(options.expanded || t.code !== null ? { code: t.code } : {}),
 						})),
 				})),
 			targets: targets.rows
 				.filter((t) => t.release_id === r.id)
 				.map((t) => {
 					const own = overrides.rows.filter((o) => o.release_target_id === t.id);
-					// A target without overrides is written as just its name.
-					if (!options.expanded && t.enabled && own.length === 0) return t.name;
+					// A target with nothing of its own is written as just its name.
+					if (!options.expanded && t.enabled && own.length === 0 && t.cpu === '') return t.name;
 					return {
 						name: t.name,
+						...(options.expanded || t.cpu !== '' ? { cpu: t.cpu } : {}),
 						enabled: t.enabled,
-						tags: own.map((o) => ({ key: o.key, allowed: o.allowed, default: o.is_default })),
+						tags: own.map((o) => ({
+							key: o.key,
+							allowed: o.allowed,
+							default: o.is_default,
+							// The editor gets every field; a file only the numbers the target changes.
+							...(options.expanded || o.value_default !== null ? { value: o.value_default } : {}),
+							...(options.expanded || o.value_min !== null ? { min: o.value_min } : {}),
+							...(options.expanded || o.value_max !== null ? { max: o.value_max } : {}),
+						})),
 					};
 				}),
 		})),

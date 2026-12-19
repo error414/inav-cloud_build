@@ -7,6 +7,7 @@ type CatalogRelease = NonNullable<Catalog['releases']>[number];
 
 interface NormalTarget {
 	name: string;
+	cpu: string;
 	enabled: boolean;
 	tags: string;
 }
@@ -16,10 +17,10 @@ function normalTargets(release: CatalogRelease | undefined): Map<string, NormalT
 	for (const item of release?.targets ?? []) {
 		const target = typeof item === 'string' ? { name: item } : item;
 		const tags = (target.tags ?? [])
-			.map((t) => `${t.key}:${t.allowed ?? true}:${t.default ?? null}`)
+			.map((t) => `${t.key}:${t.allowed ?? true}:${t.default ?? null}:${t.value ?? ''}:${t.min ?? ''}:${t.max ?? ''}`)
 			.sort()
 			.join(' ');
-		result.set(target.name, { name: target.name, enabled: target.enabled ?? true, tags });
+		result.set(target.name, { name: target.name, cpu: (target.cpu ?? '').trim(), enabled: target.enabled ?? true, tags });
 	}
 	return result;
 }
@@ -43,9 +44,12 @@ function normalTags(release: CatalogRelease | undefined): Map<string, string> {
 				.filter(Boolean)
 				.join(',');
 			const dependsOn = visible === 'depends' ? [...(tag.dependsOn ?? [])].sort().join(',') : '';
+			const requires = [...new Set(tag.requires ?? [])].sort().join(',');
+			const requiresIfAllowed = [...new Set(tag.requiresIfAllowed ?? [])].sort().join(',');
+			const number = tag.type === 'int' ? `int:${tag.value ?? ''}:${tag.min ?? ''}:${tag.max ?? ''}` : 'switch';
 			result.set(
 				tag.key,
-				[group.name, index, tag.description ?? '', tag.default ?? false, compileWith, visible, dependsOn].join('|'),
+				[group.name, index, tag.description ?? '', tag.default ?? false, compileWith, visible, dependsOn, requires, requiresIfAllowed, number, tag.code ?? ''].join('|'),
 			);
 		}
 	}
@@ -98,7 +102,7 @@ function computeDiff(current: Catalog, incoming: Catalog): ReleaseDiff[] {
 		const changed = [...targets.values()]
 			.filter((t) => {
 				const old = oldTargets.get(t.name);
-				return old !== undefined && (old.enabled !== t.enabled || old.tags !== t.tags);
+				return old !== undefined && (old.enabled !== t.enabled || old.tags !== t.tags || old.cpu !== t.cpu);
 			})
 			.map((t) => t.name);
 		if (added.length > 0) lines.push(`Added targets (${added.length}): ${list(added)}`);
@@ -125,6 +129,7 @@ export function ImportExport() {
 	const [diff, setDiff] = useState<ReleaseDiff[] | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [done, setDone] = useState<string | null>(null);
+	const [warnings, setWarnings] = useState<string[]>([]);
 	const [busy, setBusy] = useState(false);
 
 	async function exportCatalog() {
@@ -144,6 +149,7 @@ export function ImportExport() {
 
 	async function preview(source: string) {
 		setDone(null);
+		setWarnings([]);
 		setDiff(null);
 		setIncoming(null);
 		let parsed: Catalog;
@@ -182,7 +188,7 @@ export function ImportExport() {
 		if (!incoming) return;
 		setBusy(true);
 		try {
-			const result = await api.post<{ releases: Array<{ name: string; action: string }> }>(
+			const result = await api.post<{ releases: Array<{ name: string; action: string; warnings: string[] }> }>(
 				'/api/admin/catalog/import',
 				incoming,
 			);
@@ -190,6 +196,7 @@ export function ImportExport() {
 			setDone(
 				`Import finished. Releases: ${result.releases.length} (${created} new, ${result.releases.length - created} updated).`,
 			);
+			setWarnings(result.releases.flatMap((r) => r.warnings.map((warning) => `${r.name}: ${warning}`)));
 			setDiff(null);
 			setIncoming(null);
 			setText('');
@@ -255,6 +262,13 @@ export function ImportExport() {
 				</p>
 				<ErrorBox error={error} />
 				{done && <div className="alert alert-ok">{done}</div>}
+				{warnings.length > 0 && (
+					<div className="alert alert-warn">
+						{warnings.map((warning) => (
+							<p key={warning}>{warning}</p>
+						))}
+					</div>
+				)}
 
 				{diff && (
 					<div className="diff">

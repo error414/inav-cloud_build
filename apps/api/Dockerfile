@@ -12,7 +12,11 @@ COPY apps/admin/package.json apps/admin/
 COPY apps/api/package.json apps/api/
 COPY apps/client/package.json apps/client/
 COPY apps/worker/package.json apps/worker/
+COPY packages/selection/package.json packages/selection/
 RUN npm ci --workspace @inav-cloud-build/api
+# The shared rules of compile tags; the app imports its compiled form.
+COPY packages/selection/ packages/selection/
+RUN npm run build --workspace @inav-cloud-build/selection
 
 FROM deps AS dev
 WORKDIR /app/apps/api
@@ -34,8 +38,10 @@ COPY apps/admin/package.json apps/admin/
 COPY apps/api/package.json apps/api/
 COPY apps/client/package.json apps/client/
 COPY apps/worker/package.json apps/worker/
+COPY packages/selection/package.json packages/selection/
 RUN npm ci --workspace @inav-cloud-build/api --omit=dev && npm cache clean --force
 WORKDIR /app/apps/api
+COPY --from=build /app/packages/selection/dist /app/packages/selection/dist
 COPY --from=build /app/apps/api/dist ./dist
 COPY apps/api/migrations ./migrations
 USER node

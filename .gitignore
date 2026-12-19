@@ -1,4 +1,6 @@
 .env
+.env.vps
+.env.worker
 node_modules/
 dist/
 .idea/

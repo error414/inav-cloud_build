@@ -8,20 +8,44 @@ import type {
 	ReleaseStatus,
 	ReleaseTag,
 	ReleaseTarget,
+	TagType,
 	TagVisibility,
 	TargetOverride,
 } from '../types';
-import { ErrorBox, SaveBar, useDraft, useLoad, useSaver } from '../ui';
+import { CODE_MAX, CODE_MIN } from '@inav-cloud-build/selection';
+import { ErrorBox, Modal, SaveBar, useDraft, useLoad, useSaver } from '../ui';
 import { STATUS_LABEL } from './Releases';
-import { TAG_KEY, TARGET_NAME, exportReleaseImport, parseReleaseImport, releaseProblem } from '../releaseImport';
+import { CPU_MAX, TAG_KEY, TARGET_NAME, exportReleaseImport, parseReleaseImport, releaseProblem, releaseWarnings } from '../releaseImport';
 
 const EMPTY: ReleaseDoc = { name: '', gitRef: '', commit: null, status: 'draft', groups: [], targets: [] };
-const NEW_TAG: ReleaseTag = { key: '', description: '', default: false, compileWith: '', visible: 'always', dependsOn: [] };
+const NEW_TAG: ReleaseTag = {
+	key: '',
+	description: '',
+	default: false,
+	compileWith: '',
+	visible: 'always',
+	dependsOn: [],
+	requires: [],
+	requiresIfAllowed: [],
+	type: 'switch',
+	value: null,
+	min: null,
+	max: null,
+	code: null,
+};
+
+/** Value of the CPU filter for targets whose CPU is not filled in. */
+const NO_CPU = '(not set)';
 
 const SELECTION_LABEL: Record<GroupSelection, string> = {
 	any: 'No restriction',
 	at_least_one: 'Selected at least one',
 	only_one: 'Only one',
+};
+
+const TYPE_LABEL: Record<TagType, string> = {
+	switch: 'Switch',
+	int: 'Number',
 };
 
 const VISIBLE_LABEL: Record<TagVisibility, string> = {
@@ -39,17 +63,31 @@ function modeOf(override: TargetOverride | undefined): Mode {
 	return override.default ? 'on' : 'off';
 }
 
-function overrideOf(key: string, mode: Mode): TargetOverride | null {
+type OverrideNumbers = Pick<TargetOverride, 'value' | 'min' | 'max'>;
+const NO_NUMBERS: OverrideNumbers = { value: null, min: null, max: null };
+
+/** `numbers` are the target's own number and limits of a number tag; a denied tag has none. */
+function overrideOf(key: string, mode: Mode, numbers: OverrideNumbers = NO_NUMBERS): TargetOverride | null {
 	switch (mode) {
 		case 'inherit':
 			return null;
 		case 'deny':
-			return { key, allowed: false, default: null };
+			return { key, allowed: false, default: null, ...NO_NUMBERS };
 		case 'on':
-			return { key, allowed: true, default: true };
+			return { key, allowed: true, default: true, ...numbers };
 		case 'off':
-			return { key, allowed: true, default: false };
+			return { key, allowed: true, default: false, ...numbers };
 	}
+}
+
+/** What a target changes on a tag, in a few words. */
+function overrideText(override: TargetOverride): string {
+	if (!override.allowed) return 'denied';
+	const parts = [override.default ? 'on' : 'off'];
+	if (override.value !== null) parts.push(`value ${override.value}`);
+	if (override.min !== null) parts.push(`min ${override.min}`);
+	if (override.max !== null) parts.push(`max ${override.max}`);
+	return parts.join(', ');
 }
 
 function moved<T>(items: T[], index: number, delta: number): T[] {
@@ -73,10 +111,19 @@ export function ReleaseEdit() {
 	const saver = useSaver();
 
 	const [filter, setFilter] = useState('');
+	// Filters of the target list; null / 'all' = not filtered.
+	const [cpuFilter, setCpuFilter] = useState<string | null>(null);
+	const [overrideFilter, setOverrideFilter] = useState<'all' | 'with' | 'without'>('all');
+	// Part of the key of a tag the target has to override.
+	const [overrideSearch, setOverrideSearch] = useState('');
+	const [enabledFilter, setEnabledFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
+	// Names of the targets checked for an action on several at once.
+	const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
 	const [adding, setAdding] = useState('');
 	const [addError, setAddError] = useState<string | null>(null);
 	const [openTarget, setOpenTarget] = useState<string | null>(null);
 	const [openGroup, setOpenGroup] = useState<number | null>(null);
+	const [tab, setTab] = useState<'groups' | 'targets'>('groups');
 	const fileInput = useRef<HTMLInputElement>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [loadNote, setLoadNote] = useState<string | null>(null);
@@ -103,7 +150,7 @@ export function ReleaseEdit() {
 			tags: draft.groups[groupIndex]!.tags.map((t, i) => (i === tagIndex ? { ...t, ...change } : t)),
 		});
 
-	/** A tag is referenced by its key (dependencies, target overrides), so a rename follows them. */
+	/** A tag is referenced by its key (dependencies, requirements, target overrides), so a rename follows them. */
 	function renameTag(groupIndex: number, tagIndex: number, key: string) {
 		const old = draft!.groups[groupIndex]!.tags[tagIndex]!.key;
 		const swap = (k: string) => (old !== '' && k === old ? key : k);
@@ -114,6 +161,8 @@ export function ReleaseEdit() {
 					...t,
 					key: gi === groupIndex && ti === tagIndex ? key : t.key,
 					dependsOn: t.dependsOn.map(swap),
+					requires: t.requires.map(swap),
+					requiresIfAllowed: t.requiresIfAllowed.map(swap),
 				})),
 			})),
 			targets: draft!.targets.map((target) => ({
@@ -128,7 +177,12 @@ export function ReleaseEdit() {
 		return {
 			groups: groups.map((g) => ({
 				...g,
-				tags: g.tags.map((t) => ({ ...t, dependsOn: t.dependsOn.filter((k) => !removed.has(k)) })),
+				tags: g.tags.map((t) => ({
+					...t,
+					dependsOn: t.dependsOn.filter((k) => !removed.has(k)),
+					requires: t.requires.filter((k) => !removed.has(k)),
+					requiresIfAllowed: t.requiresIfAllowed.filter((k) => !removed.has(k)),
+				})),
 			})),
 			targets: draft!.targets.map((target) => ({ ...target, tags: target.tags.filter((o) => !removed.has(o.key)) })),
 		};
@@ -179,7 +233,7 @@ export function ReleaseEdit() {
 		const existing = new Set(draft!.targets.map((t) => t.name));
 		const fresh = [...new Set(names)].filter((n) => !existing.has(n));
 		set({
-			targets: [...draft!.targets, ...fresh.map((name) => ({ name, enabled: true, tags: [] }))].sort((a, b) =>
+			targets: [...draft!.targets, ...fresh.map((name) => ({ name, cpu: '', enabled: true, tags: [] }))].sort((a, b) =>
 				a.name.localeCompare(b.name),
 			),
 		});
@@ -189,8 +243,25 @@ export function ReleaseEdit() {
 
 	function setOverride(target: ReleaseTarget, key: string, mode: Mode) {
 		const rest = target.tags.filter((t) => t.key !== key);
-		const next = overrideOf(key, mode);
+		// Switching between on and off keeps the numbers the target already has.
+		const current = target.tags.find((t) => t.key === key);
+		const next = overrideOf(key, mode, current ? { value: current.value, min: current.min, max: current.max } : NO_NUMBERS);
 		setTarget(target.name, { tags: next ? [...rest, next].sort((a, b) => a.key.localeCompare(b.key)) : rest });
+	}
+
+	/**
+	 * The target's own number or limit of a number tag. An override always states its default,
+	 * so a tag that had none gets one with the default of the release.
+	 */
+	function setOverrideNumber(target: ReleaseTarget, tag: ReleaseTag, change: Partial<OverrideNumbers>) {
+		const current = target.tags.find((t) => t.key === tag.key);
+		if (current && !current.allowed) return;
+		const next: TargetOverride = {
+			...(current ?? { key: tag.key, allowed: true, default: tag.default, ...NO_NUMBERS }),
+			...change,
+		};
+		const rest = target.tags.filter((t) => t.key !== tag.key);
+		setTarget(target.name, { tags: [...rest, next].sort((a, b) => a.key.localeCompare(b.key)) });
 	}
 
 	// --- Groups and targets from a JSON file: loaded into the form, saved with the usual Save ---
@@ -202,6 +273,11 @@ export function ReleaseEdit() {
 			setOpenTarget(null);
 			setOpenGroup(null);
 			setFilter('');
+			setCpuFilter(null);
+			setOverrideFilter('all');
+			setOverrideSearch('');
+			setEnabledFilter('all');
+			setChecked(new Set());
 			setLoadError(null);
 			const parts = [
 				loaded.groups ? `${loaded.groups.length} groups with ${loaded.groups.reduce((n, g) => n + g.tags.length, 0)} tags` : null,
@@ -222,7 +298,46 @@ export function ReleaseEdit() {
 		URL.revokeObjectURL(url);
 	}
 
-	const shownTargets = draft.targets.filter((t) => t.name.toLowerCase().includes(filter.trim().toLowerCase()));
+	// The CPUs the targets have, for the filter; a CPU that is gone from the list no longer filters.
+	const cpus = [...new Set(draft.targets.map((t) => t.cpu || NO_CPU))].sort((a, b) =>
+		a === NO_CPU ? 1 : b === NO_CPU ? -1 : a.localeCompare(b),
+	);
+	const cpuShown = cpuFilter !== null && cpus.includes(cpuFilter) ? cpuFilter : null;
+	const search = filter.trim().toLowerCase();
+	const overrideKey = overrideSearch.trim().toLowerCase();
+	const shownTargets = draft.targets.filter(
+		(t) =>
+			t.name.toLowerCase().includes(search) &&
+			(cpuShown === null || (t.cpu || NO_CPU) === cpuShown) &&
+			(overrideFilter === 'all' || (overrideFilter === 'with') === t.tags.length > 0) &&
+			(overrideKey === '' || t.tags.some((o) => o.key.toLowerCase().includes(overrideKey))) &&
+			(enabledFilter === 'all' || (enabledFilter === 'enabled') === t.enabled),
+	);
+	// An action on several targets takes the checked ones that are listed right now.
+	const picked = shownTargets.filter((t) => checked.has(t.name));
+	const pickedNames = new Set(picked.map((t) => t.name));
+	const filtered = shownTargets.length !== draft.targets.length;
+
+	function check(names: string[], on: boolean) {
+		const next = new Set(checked);
+		for (const name of names) (on ? next.add(name) : next.delete(name));
+		setChecked(next);
+	}
+
+	function removeTargets(names: ReadonlySet<string>) {
+		set({ targets: draft!.targets.filter((t) => !names.has(t.name)) });
+		check([...names], false);
+		if (openTarget !== null && names.has(openTarget)) setOpenTarget(null);
+	}
+
+	function removePicked() {
+		const what = picked.length === 1 ? `target ${picked[0]!.name}` : `${picked.length} targets`;
+		if (!window.confirm(`Remove ${what} from the release?`)) return;
+		removeTargets(pickedNames);
+	}
+
+	const enablePicked = (enabled: boolean) =>
+		set({ targets: draft.targets.map((t) => (pickedNames.has(t.name) ? { ...t, enabled } : t)) });
 	const allTags = draft.groups.flatMap((g) => g.tags);
 	const nameValid = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(draft.name);
 	const problem = !nameValid
@@ -230,6 +345,7 @@ export function ReleaseEdit() {
 		: draft.gitRef.trim() === ''
 			? 'Enter the source: a tag, a branch or a full commit SHA.'
 			: releaseProblem(draft.groups, draft.targets);
+	const warnings = problem === null ? releaseWarnings(draft.groups, draft.targets) : [];
 	const sourceIsSha = /^[0-9a-fA-F]{40}$/.test(draft.gitRef.trim());
 
 	function save() {
@@ -243,7 +359,11 @@ export function ReleaseEdit() {
 				groups: draft!.groups.map((g) => ({
 					...g,
 					name: g.name.trim(),
-					tags: g.tags.map((t) => ({ ...t, dependsOn: t.visible === 'depends' ? t.dependsOn : [] })),
+					tags: g.tags.map((t) => ({
+						...t,
+						dependsOn: t.visible === 'depends' ? t.dependsOn : [],
+						...(t.type === 'int' ? {} : { value: null, min: null, max: null }),
+					})),
 				})),
 			};
 			if (isNew) {
@@ -375,18 +495,42 @@ export function ReleaseEdit() {
 			</section>
 
 			<section className="card form-section">
+				<div className="tabs" role="tablist">
+					<button
+						type="button"
+						role="tab"
+						id="tab-groups"
+						aria-selected={tab === 'groups'}
+						aria-controls="panel-groups"
+						className={tab === 'groups' ? 'tab active' : 'tab'}
+						onClick={() => setTab('groups')}
+					>
+						Groups <span className="tab-count">{draft.groups.length}</span>
+					</button>
+					<button
+						type="button"
+						role="tab"
+						id="tab-targets"
+						aria-selected={tab === 'targets'}
+						aria-controls="panel-targets"
+						className={tab === 'targets' ? 'tab active' : 'tab'}
+						onClick={() => setTab('targets')}
+					>
+						Targets <span className="tab-count">{draft.targets.length}</span>
+					</button>
+				</div>
+
+				{tab === 'groups' && (
+				<div role="tabpanel" id="panel-groups" aria-labelledby="tab-groups">
 				<div className="section-head">
-					<h2>
-						Groups <span className="muted">({draft.groups.length})</span>
-					</h2>
+					<p className="muted">
+						Compile tags are organised in groups. Every target of the release offers all of them; exceptions for
+						single targets are set on the Targets tab. The order here is the order the user sees.
+					</p>
 					<button type="button" className="btn" onClick={addGroup}>
 						Add group
 					</button>
 				</div>
-				<p className="muted">
-					Compile tags are organised in groups. Every target of the release offers all of them; exceptions for single
-					targets are set below. The order here is the order the user sees.
-				</p>
 				{draft.groups.length === 0 && <p className="muted">The release has no groups, so it is built without any options.</p>}
 				{draft.groups.map((group, groupIndex) => (
 					<GroupCard
@@ -405,15 +549,14 @@ export function ReleaseEdit() {
 						onRemoveTag={(tagIndex) => removeTag(groupIndex, tagIndex)}
 					/>
 				))}
-			</section>
+				</div>
+				)}
 
-			<section className="card form-section">
-				<h2>
-					Targets <span className="muted">({draft.targets.length})</span>
-				</h2>
+				{tab === 'targets' && (
+				<div role="tabpanel" id="panel-targets" aria-labelledby="tab-targets">
 				<p className="muted">
-					A target inherits every tag of the release. Use Overrides to deny a tag for one target or to give it a
-					different default.
+					A target inherits every tag of the release. Use Overrides to deny a tag for one target, to give it a
+					different default or, for a number tag, a different number and limits.
 				</p>
 				<div className="inline-form">
 					<input
@@ -433,8 +576,67 @@ export function ReleaseEdit() {
 				</div>
 				<ErrorBox error={addError} />
 
-				{draft.targets.length > 8 && (
-					<input className="filter" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Search targets…" />
+				{draft.targets.length > 0 && (
+					<>
+						<div className="filters">
+							<label>
+								Search
+								<input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Target name…" />
+							</label>
+							<label>
+								CPU
+								<select value={cpuShown ?? ''} onChange={(e) => setCpuFilter(e.target.value === '' ? null : e.target.value)}>
+									<option value="">All</option>
+									{cpus.map((cpu) => (
+										<option key={cpu} value={cpu}>
+											{cpu}
+										</option>
+									))}
+								</select>
+							</label>
+							<label>
+								Tag overrides
+								<select value={overrideFilter} onChange={(e) => setOverrideFilter(e.target.value as typeof overrideFilter)}>
+									<option value="all">All</option>
+									<option value="with">With overrides</option>
+									<option value="without">Without overrides</option>
+								</select>
+							</label>
+							<label>
+								Overridden tag
+								<input
+									className="mono"
+									value={overrideSearch}
+									onChange={(e) => setOverrideSearch(e.target.value)}
+									placeholder="Tag key…"
+									spellCheck={false}
+								/>
+							</label>
+							<label>
+								Enabled
+								<select value={enabledFilter} onChange={(e) => setEnabledFilter(e.target.value as typeof enabledFilter)}>
+									<option value="all">All</option>
+									<option value="enabled">Enabled only</option>
+									<option value="disabled">Disabled only</option>
+								</select>
+							</label>
+						</div>
+						<div className="bulk">
+							<span className="muted">
+								{filtered ? `${shownTargets.length} of ${draft.targets.length} targets shown` : `${draft.targets.length} targets`},{' '}
+								{picked.length} selected
+							</span>
+							<button type="button" className="btn btn-small" onClick={() => enablePicked(true)} disabled={picked.length === 0}>
+								Enable selected
+							</button>
+							<button type="button" className="btn btn-small" onClick={() => enablePicked(false)} disabled={picked.length === 0}>
+								Disable selected
+							</button>
+							<button type="button" className="btn btn-small btn-danger" onClick={removePicked} disabled={picked.length === 0}>
+								Remove selected
+							</button>
+						</div>
+					</>
 				)}
 
 				{draft.targets.length === 0 ? (
@@ -443,8 +645,21 @@ export function ReleaseEdit() {
 					<table className="table">
 						<thead>
 							<tr>
+								<th className="col-check">
+									<input
+										type="checkbox"
+										checked={shownTargets.length > 0 && picked.length === shownTargets.length}
+										ref={(box) => {
+											if (box) box.indeterminate = picked.length > 0 && picked.length < shownTargets.length;
+										}}
+										onChange={(e) => check(shownTargets.map((t) => t.name), e.target.checked)}
+										disabled={shownTargets.length === 0}
+										aria-label="Select all listed targets"
+									/>
+								</th>
 								<th>Enabled</th>
 								<th>Target</th>
+								<th>CPU</th>
 								<th>Tag overrides</th>
 								<th />
 							</tr>
@@ -455,19 +670,33 @@ export function ReleaseEdit() {
 									key={target.name}
 									target={target}
 									open={openTarget === target.name}
+									checked={checked.has(target.name)}
+									onChecked={(on) => check([target.name], on)}
+									onCpu={(cpu) => setTarget(target.name, { cpu })}
 									groups={draft.groups}
 									hasTags={allTags.some((t) => t.key !== '')}
 									onToggleOpen={() => setOpenTarget(openTarget === target.name ? null : target.name)}
 									onEnabled={(enabled) => setTarget(target.name, { enabled })}
 									onOverride={(key, mode) => setOverride(target, key, mode)}
-									onRemove={() => set({ targets: draft.targets.filter((t) => t.name !== target.name) })}
+									onOverrideNumber={(tag, change) => setOverrideNumber(target, tag, change)}
+									onRemove={() => removeTargets(new Set([target.name]))}
 								/>
 							))}
 						</tbody>
 					</table>
 				)}
-				{shownTargets.length === 0 && draft.targets.length > 0 && <p className="muted">No targets match the search.</p>}
+				{shownTargets.length === 0 && draft.targets.length > 0 && <p className="muted">No targets match the filters.</p>}
+				</div>
+				)}
 			</section>
+
+			{warnings.length > 0 && (
+				<div className="alert alert-warn">
+					{warnings.map((warning) => (
+						<p key={warning}>{warning}</p>
+					))}
+				</div>
+			)}
 
 			<SaveBar
 				dirty={dirty || isNew}
@@ -477,6 +706,7 @@ export function ReleaseEdit() {
 				onReset={() => {
 					reset();
 					setOpenGroup(null);
+					setChecked(new Set());
 					setLoadNote(null);
 					setLoadError(null);
 					saver.clearError();
@@ -586,15 +816,17 @@ function GroupCard({
 							<thead>
 								<tr>
 									<th>Tag</th>
+									<th>Code</th>
+									<th>Type</th>
 									<th>Description</th>
 									<th>Must be compiled with</th>
 									<th>Visible</th>
+									<th>Requires</th>
 									<th>Default</th>
 									<th />
 								</tr>
 							</thead>
-							<tbody>
-								{group.tags.map((tag, tagIndex) => (
+							{group.tags.map((tag, tagIndex) => (
 									<TagRows
 										key={tagIndex}
 										tag={tag}
@@ -607,8 +839,7 @@ function GroupCard({
 										onMove={(delta) => onChange({ tags: moved(group.tags, tagIndex, delta) })}
 										onRemove={() => onRemoveTag(tagIndex)}
 									/>
-								))}
-							</tbody>
+							))}
 						</table>
 					)}
 					<button type="button" className="btn" onClick={() => onChange({ tags: [...group.tags, { ...NEW_TAG }] })}>
@@ -642,20 +873,115 @@ function TagRows({
 	onRemove: () => void;
 }) {
 	const label = tag.key || 'the tag';
+	const required = tag.requires.length + tag.requiresIfAllowed.length;
+	// The window open for this tag, if any.
+	const [panel, setPanel] = useState<'number' | 'requires' | 'depends' | null>(null);
+	const close = () => setPanel(null);
+	const numberOpen = panel === 'number' && tag.type === 'int';
+	const requiresOpen = panel === 'requires';
+	const dependsOpen = panel === 'depends' && tag.visible === 'depends';
 	// Other tags of the whole release, by group; a tag cannot depend on itself.
 	const candidates = allGroups
 		.map((g) => ({ name: g.name.trim() || 'Unnamed group', tags: g.tags.filter((t) => t.key !== '' && t !== tag) }))
 		.filter((g) => g.tags.length > 0);
+	const count = (n: number) => (n === 0 ? 'None' : `${n} ${n === 1 ? 'tag' : 'tags'}`);
+	const codeError =
+		tag.code === null
+			? null
+			: !Number.isInteger(tag.code) || tag.code < CODE_MIN || tag.code > CODE_MAX
+				? `A whole number from ${CODE_MIN} to ${CODE_MAX}.`
+				: allGroups.some((g) => g.tags.some((t) => t !== tag && t.code === tag.code))
+					? 'Another tag has this code.'
+					: null;
 
 	function toggleDependency(key: string, on: boolean) {
 		onChange({ dependsOn: on ? [...tag.dependsOn, key] : tag.dependsOn.filter((k) => k !== key) });
 	}
 
+	/** A tag is required always, only on targets that have it, or not at all. */
+	function setRequirement(key: string, mode: 'no' | 'always' | 'ifAllowed') {
+		const without = (keys: string[]) => keys.filter((k) => k !== key);
+		onChange({
+			requires: mode === 'always' ? [...without(tag.requires), key] : without(tag.requires),
+			requiresIfAllowed: mode === 'ifAllowed' ? [...without(tag.requiresIfAllowed), key] : without(tag.requiresIfAllowed),
+		});
+	}
+
 	return (
-		<>
-			<tr>
+		<tbody className="tag-block">
+			<tr className="tag-head">
 				<td>
 					<KeyInput value={tag.key} taken={taken} onCommit={onRename} />
+				</td>
+				<td>
+					<input
+						type="number"
+						step={1}
+						min={CODE_MIN}
+						max={CODE_MAX}
+						className={codeError ? 'mono code-input invalid' : 'mono code-input'}
+						value={tag.code ?? ''}
+						onChange={(e) => {
+							const code = e.target.value.trim() === '' ? null : Number(e.target.value);
+							onChange({ code: code === null || Number.isNaN(code) ? null : code });
+						}}
+						aria-label={`Code of ${label}`}
+						aria-invalid={codeError !== null}
+						title="A number that stands for the tag; the firmware build reads the codes of its target from the API. Empty = no code."
+					/>
+					{codeError && <span className="field-error">{codeError}</span>}
+				</td>
+				<td>
+					<div className="visible-cell">
+						<select
+							value={tag.type}
+							onChange={(e) => {
+								const type = e.target.value as TagType;
+								onChange({ type });
+								// Choosing Number opens its value and limits straight away.
+								if (type === 'int') setPanel('number');
+								else if (panel === 'number') close();
+							}}
+							aria-label={`Type of ${label}`}
+							title="Switch: compiled as -DKEY. Number: a whole number the user can change, compiled as -DKEY=number."
+						>
+							{(Object.keys(TYPE_LABEL) as TagType[]).map((type) => (
+								<option key={type} value={type}>
+									{TYPE_LABEL[type]}
+								</option>
+							))}
+						</select>
+						{/* Always rendered, only hidden, so the column keeps its width whatever is selected. */}
+						<button
+							type="button"
+							className={tag.type === 'int' && tag.value === null ? 'btn btn-small btn-invalid' : 'btn btn-small'}
+							style={tag.type === 'int' ? undefined : { visibility: 'hidden' }}
+							disabled={tag.type !== 'int'}
+							aria-hidden={tag.type !== 'int'}
+							onClick={() => setPanel('number')}
+							aria-label={`Value and limits of ${label}`}
+							title={tag.type === 'int' && tag.value !== null ? `Value ${tag.value}` : undefined}
+						>
+							Show
+						</button>
+					</div>
+					{numberOpen && (
+						<Modal title={<>Number of <span className="mono">{label}</span></>} onClose={close}>
+							<div className="tag-number">
+								<NumberField label="Value" value={tag.value} onChange={(value) => onChange({ value })} required aria={`Value of ${label}`} />
+								<NumberField label="Min" value={tag.min} onChange={(min) => onChange({ min })} aria={`Smallest value of ${label}`} />
+								<NumberField label="Max" value={tag.max} onChange={(max) => onChange({ max })} aria={`Largest value of ${label}`} />
+							</div>
+							<p className="muted">
+								Compiled as{' '}
+								<code>
+									-D{tag.key || 'KEY'}={tag.value ?? 'value'}
+								</code>{' '}
+								while the tag is selected. The user can change the number within Min and Max (empty = no limit), also
+								while another tag requires this one.
+							</p>
+						</Modal>
+					)}
 				</td>
 				<td>
 					<input
@@ -678,17 +1004,131 @@ function TagRows({
 					/>
 				</td>
 				<td>
-					<select
-						value={tag.visible}
-						onChange={(e) => onChange({ visible: e.target.value as TagVisibility })}
-						aria-label={`Visibility of ${label}`}
+					<div className="visible-cell">
+						<select
+							value={tag.visible}
+							onChange={(e) => {
+								const visible = e.target.value as TagVisibility;
+								onChange({ visible });
+								// Choosing "Depends on…" opens its options straight away.
+								if (visible === 'depends') setPanel('depends');
+								else if (panel === 'depends') close();
+							}}
+							aria-label={`Visibility of ${label}`}
+						>
+							{(Object.keys(VISIBLE_LABEL) as TagVisibility[]).map((visible) => (
+								<option key={visible} value={visible}>
+									{VISIBLE_LABEL[visible]}
+								</option>
+							))}
+						</select>
+						{/* Always rendered, only hidden, so the column keeps its width whatever is selected. */}
+						<button
+							type="button"
+							className={tag.visible === 'depends' && tag.dependsOn.length === 0 ? 'btn btn-small btn-invalid' : 'btn btn-small'}
+							style={tag.visible === 'depends' ? undefined : { visibility: 'hidden' }}
+							disabled={tag.visible !== 'depends'}
+							aria-hidden={tag.visible !== 'depends'}
+							onClick={() => setPanel('depends')}
+							aria-label={`Tags ${label} depends on`}
+						>
+							{count(tag.dependsOn.length)}
+						</button>
+					</div>
+					{dependsOpen && (
+						<Modal title={<><span className="mono">{label}</span> depends on</>} onClose={close}>
+							<div className="depends">
+								<div className="depends-note muted">
+									<strong>{label}</strong> is shown only while at least one of the checked tags is selected.
+								</div>
+								{candidates.length === 0 ? (
+									<span className="muted">There is no other tag in the release yet.</span>
+								) : (
+									candidates.map((candidate) => (
+										<div key={candidate.name} className="depends-group">
+											<div className="muted">{candidate.name}</div>
+											<div className="depends-grid">
+												{candidate.tags.map((other) => (
+													<label
+														key={other.key}
+														title={other.description}
+														className={tag.dependsOn.includes(other.key) ? 'on' : undefined}
+													>
+														<input
+															type="checkbox"
+															checked={tag.dependsOn.includes(other.key)}
+															onChange={(e) => toggleDependency(other.key, e.target.checked)}
+														/>
+														<span className="mono">{other.key}</span>
+													</label>
+												))}
+											</div>
+										</div>
+									))
+								)}
+								{tag.dependsOn.length === 0 && candidates.length > 0 && <span className="text-bad">Check at least one tag.</span>}
+							</div>
+						</Modal>
+					)}
+				</td>
+				<td>
+					<button
+						type="button"
+						className="btn btn-small"
+						onClick={() => setPanel('requires')}
+						aria-label={`Tags required by ${label}`}
 					>
-						{(Object.keys(VISIBLE_LABEL) as TagVisibility[]).map((visible) => (
-							<option key={visible} value={visible}>
-								{VISIBLE_LABEL[visible]}
-							</option>
-						))}
-					</select>
+						{count(required)}
+					</button>
+					{requiresOpen && (
+						<Modal title={<><span className="mono">{label}</span> requires</>} onClose={close}>
+							<div className="depends">
+								<div className="depends-note muted">
+									While <strong>{label}</strong> is selected, these tags are selected too and the user cannot deselect them.
+									A target that denies a required tag does not offer {label} either, unless the requirement is set to
+									“where allowed”.
+								</div>
+								{candidates.length === 0 ? (
+									<span className="muted">There is no other tag in the release yet.</span>
+								) : (
+									candidates.map((candidate) => (
+										<div key={candidate.name} className="depends-group">
+											<div className="muted">{candidate.name}</div>
+											<div className="depends-grid requires-grid">
+												{candidate.tags.map((other) => {
+													const mode = tag.requires.includes(other.key)
+														? 'always'
+														: tag.requiresIfAllowed.includes(other.key)
+															? 'ifAllowed'
+															: 'no';
+													return (
+														<label key={other.key} title={other.description} className={mode !== 'no' ? 'on' : undefined}>
+															<input
+																type="checkbox"
+																checked={mode !== 'no'}
+																onChange={(e) => setRequirement(other.key, e.target.checked ? 'always' : 'no')}
+															/>
+															<span className="mono">{other.key}</span>
+															{mode !== 'no' && (
+																<select
+																	value={mode}
+																	onChange={(e) => setRequirement(other.key, e.target.value as 'always' | 'ifAllowed')}
+																	aria-label={`When ${label} requires ${other.key}`}
+																>
+																	<option value="always">always</option>
+																	<option value="ifAllowed">where allowed</option>
+																</select>
+															)}
+														</label>
+													);
+												})}
+											</div>
+										</div>
+									))
+								)}
+							</div>
+						</Modal>
+					)}
 				</td>
 				<td>
 					<input
@@ -717,43 +1157,48 @@ function TagRows({
 			</tr>
 			{tag.visible === 'never' && (
 				<tr className="row-detail">
-					<td colSpan={6} className="muted">
+					<td colSpan={9} className="muted">
 						Hidden from the user: {tag.default ? 'always compiled in (Default is checked).' : 'never compiled in (Default is not checked).'}
 					</td>
 				</tr>
 			)}
-			{tag.visible === 'depends' && (
-				<tr className="row-detail">
-					<td colSpan={6}>
-						<div className="depends">
-							<div>
-								<strong>{label}</strong> is shown only while at least one of the checked tags is selected:
-							</div>
-							{candidates.length === 0 ? (
-								<span className="muted">There is no other tag in the release yet.</span>
-							) : (
-								candidates.map((candidate) => (
-									<div key={candidate.name} className="depends-group">
-										<span className="muted">{candidate.name}</span>
-										{candidate.tags.map((other) => (
-											<label key={other.key} title={other.description}>
-												<input
-													type="checkbox"
-													checked={tag.dependsOn.includes(other.key)}
-													onChange={(e) => toggleDependency(other.key, e.target.checked)}
-												/>
-												<span className="mono">{other.key}</span>
-											</label>
-										))}
-									</div>
-								))
-							)}
-							{tag.dependsOn.length === 0 && candidates.length > 0 && <span className="text-bad">Check at least one tag.</span>}
-						</div>
-					</td>
-				</tr>
-			)}
-		</>
+		</tbody>
+	);
+}
+
+/** A whole number that may be left empty (null). */
+function NumberField({
+	label,
+	value,
+	onChange,
+	required = false,
+	placeholder,
+	aria,
+}: {
+	label: string;
+	value: number | null;
+	onChange: (value: number | null) => void;
+	required?: boolean;
+	placeholder?: string;
+	aria: string;
+}) {
+	return (
+		<label>
+			<span className="muted">{label}</span>
+			<input
+				type="number"
+				step={1}
+				className={required && value === null ? 'mono invalid' : 'mono'}
+				value={value ?? ''}
+				placeholder={placeholder}
+				onChange={(e) => {
+					const number = e.target.value.trim() === '' ? null : Number(e.target.value);
+					onChange(number === null || Number.isNaN(number) ? null : number);
+				}}
+				aria-label={aria}
+				aria-invalid={required && value === null}
+			/>
+		</label>
 	);
 }
 
@@ -799,29 +1244,67 @@ function KeyInput({ value, taken, onCommit }: { value: string; taken: (key: stri
 	);
 }
 
+/**
+ * The processor of a target. Applied when the field is left, not on every keystroke: with
+ * the CPU filter on, a half-typed name would take the row away from under the cursor.
+ */
+function CpuInput({ value, label, onCommit }: { value: string; label: string; onCommit: (cpu: string) => void }) {
+	const [text, setText] = useState(value);
+	useEffect(() => setText(value), [value]);
+	return (
+		<input
+			type="text"
+			className="mono cpu-input"
+			value={text}
+			maxLength={CPU_MAX}
+			onChange={(e) => setText(e.target.value)}
+			onBlur={() => {
+				if (text.trim() !== value) onCommit(text.trim());
+				else setText(value);
+			}}
+			onKeyDown={(e) => {
+				if (e.key === 'Enter') e.currentTarget.blur();
+			}}
+			spellCheck={false}
+			aria-label={label}
+		/>
+	);
+}
+
 function TargetRows({
 	target,
 	open,
+	checked,
 	groups,
 	hasTags,
 	onToggleOpen,
+	onChecked,
 	onEnabled,
+	onCpu,
 	onOverride,
+	onOverrideNumber,
 	onRemove,
 }: {
 	target: ReleaseTarget;
 	open: boolean;
+	checked: boolean;
 	groups: ReleaseGroup[];
 	hasTags: boolean;
 	onToggleOpen: () => void;
+	onChecked: (checked: boolean) => void;
 	onEnabled: (enabled: boolean) => void;
+	onCpu: (cpu: string) => void;
 	onOverride: (key: string, mode: Mode) => void;
+	onOverrideNumber: (tag: ReleaseTag, change: Partial<OverrideNumbers>) => void;
 	onRemove: () => void;
 }) {
 	const overrides = new Map(target.tags.map((t) => [t.key, t]));
 	return (
 		<>
 			<tr className={target.enabled ? '' : 'row-off'}>
+				<td className="col-check">
+					<input type="checkbox" checked={checked} onChange={(e) => onChecked(e.target.checked)} aria-label={`Select target ${target.name}`} />
+				</td>
 				<td>
 					<input
 						type="checkbox"
@@ -832,10 +1315,13 @@ function TargetRows({
 				</td>
 				<td className="mono">{target.name}</td>
 				<td>
+					<CpuInput value={target.cpu} label={`CPU of ${target.name}`} onCommit={onCpu} />
+				</td>
+				<td>
 					{target.tags.length === 0 ? (
 						<span className="muted">none, everything from the release</span>
 					) : (
-						target.tags.map((t) => `${t.key} (${t.allowed ? (t.default ? 'on' : 'off') : 'denied'})`).join(', ')
+						target.tags.map((t) => `${t.key} (${overrideText(t)})`).join(', ')
 					)}
 				</td>
 				<td className="actions">
@@ -849,8 +1335,8 @@ function TargetRows({
 			</tr>
 			{open && (
 				<tr className="row-detail">
-					<td />
-					<td colSpan={3}>
+					<td colSpan={2} />
+					<td colSpan={4}>
 						{groups
 							.filter((group) => group.tags.some((t) => t.key !== ''))
 							.map((group, index) => (
@@ -860,7 +1346,7 @@ function TargetRows({
 										{group.tags
 											.filter((tag) => tag.key !== '')
 											.map((tag) => (
-												<label key={tag.key}>
+												<label key={tag.key} className={overrides.has(tag.key) ? 'overridden' : undefined}>
 													<span className="mono">{tag.key}</span>
 													<select value={modeOf(overrides.get(tag.key))} onChange={(e) => onOverride(tag.key, e.target.value as Mode)}>
 														<option value="inherit">From release (default {tag.default ? 'on' : 'off'})</option>
@@ -868,6 +1354,21 @@ function TargetRows({
 														<option value="off">Allowed, default off</option>
 														<option value="deny">Denied</option>
 													</select>
+													{tag.type === 'int' && overrides.get(tag.key)?.allowed !== false && (
+														<span className="override-numbers">
+															{(['value', 'min', 'max'] as const).map((field) => (
+																<NumberField
+																	key={field}
+																	label={field === 'value' ? 'Value' : field === 'min' ? 'Min' : 'Max'}
+																	value={overrides.get(tag.key)?.[field] ?? null}
+																	placeholder={tag[field] === null ? 'none' : String(tag[field])}
+																	onChange={(number) => onOverrideNumber(tag, { [field]: number })}
+																	aria={`${field} of ${tag.key} on ${target.name}`}
+																/>
+															))}
+															<span className="muted">Empty = as in the release.</span>
+														</span>
+													)}
 												</label>
 											))}
 									</div>

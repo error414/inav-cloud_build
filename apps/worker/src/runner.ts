@@ -51,12 +51,25 @@ export function parseProgress(line: string): number | null {
 	return Math.min(99, Math.floor((Number(match[1]) / total) * 100));
 }
 
+/** Date and time for the build log: "2026-12-21 14:03:22 UTC". */
+export function formatTimestamp(date: Date): string {
+	return `${date.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+/** Duration for the build log: "1 min 23 s" or "45 s". */
+export function formatDuration(ms: number): string {
+	const seconds = Math.round(ms / 1000);
+	const minutes = Math.floor(seconds / 60);
+	return minutes > 0 ? `${minutes} min ${seconds % 60} s` : `${seconds} s`;
+}
+
 /** One running job: prepares the environment, builds the target, uploads the result and cleans up. */
 export class JobRun {
 	progress = 0;
 	stage = 'preparing';
 	readonly done: Promise<void>;
 
+	private readonly startedAt = Date.now();
 	private stopReason: StopReason | null = null;
 	private stopListeners: Array<() => void> = [];
 	private readonly log: JobLog;
@@ -109,8 +122,12 @@ export class JobRun {
 		try {
 			await mkdir(dir, { recursive: true });
 
-			// 1) Build environment for the commit (built on the first job, afterwards it already exists).
-			this.log.note(`Build ${job.build}, target ${job.target}, commit ${job.commit}`);
+			// 1) Build environment for the commit. It normally exists already (the worker prepares it outside
+			//    jobs); it is built here only after that preparation failed, or if the image was deleted meanwhile.
+			this.log.note(`Build started: ${formatTimestamp(new Date(this.startedAt))}`);
+			this.log.note(`ID: ${job.id}`);
+			this.log.note(`Commit: ${job.commit}`);
+			this.log.note(`Build ${job.build}, target ${job.target}`);
 			this.log.note('Preparing the build environment');
 			const image = await Promise.race([
 				ensureImage(job.repoUrl, job.commit, job.limits.prepareTimeoutSeconds * 1000, (line) => this.log.line(line)),
@@ -197,6 +214,10 @@ export class JobRun {
 			'--security-opt=no-new-privileges',
 			'--pids-limit=1024',
 			`--memory=${config.buildMemory}`,
+			// The hex goes to an anonymous volume. Under gVisor (runsc) the container's own filesystem
+			// stays inside the sandbox, so `docker cp` would find /out empty. Removed with the container.
+			'--volume',
+			'/out',
 			'--env',
 			`ICB_TAGS=${job.tags.join(' ')}`,
 		];
@@ -276,6 +297,7 @@ export class JobRun {
 					sha256: createHash('sha256').update(data).digest('hex'),
 				};
 				this.log.note(`Done: ${hex.filename} (${data.length} B)`);
+				this.log.note(`SHA-256: ${hexInfo.sha256}`);
 			} catch (err) {
 				result = 'failed';
 				error = `Failed to upload the hex file to storage: ${(err as Error).message}`;
@@ -283,6 +305,7 @@ export class JobRun {
 			}
 		}
 
+		this.log.note(`Total build time: ${formatDuration(Date.now() - this.startedAt)}`);
 		await this.log.drain();
 		let logUploaded = false;
 		if (urls) {

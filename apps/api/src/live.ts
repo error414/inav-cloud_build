@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { Server } from 'socket.io';
 import { SESSION_COOKIE, verifySessionToken } from './auth.js';
-import { bus, type LogEvent } from './events.js';
+import { bus, type ImageLogEvent, type LogEvent } from './events.js';
 import { listJobs } from './services/jobs.js';
 import { listWorkers } from './services/workers.js';
 
@@ -38,8 +38,11 @@ export function attachLive(app: FastifyInstance): Server {
 
 	io.use((socket, next) => {
 		const token = cookieValue(socket.handshake.headers.cookie, SESSION_COOKIE);
-		if (token && verifySessionToken(token)) next();
-		else next(new Error('unauthorized'));
+		// Checked when the connection opens. An account that ends later is signed out by the next
+		// REST call of the admin UI, which closes the connection too.
+		void (token ? verifySessionToken(token) : Promise.resolve(null))
+			.then((user) => next(user ? undefined : new Error('unauthorized')))
+			.catch(() => next(new Error('unauthorized')));
 	});
 
 	const hasClients = () => (io.sockets.adapter.rooms.get(ADMIN_ROOM)?.size ?? 0) > 0;
@@ -63,8 +66,12 @@ export function attachLive(app: FastifyInstance): Server {
 	const onLog = (event: LogEvent) => {
 		io.to(`job:${event.jobId}`).emit('log', event);
 	};
+	const onImageLog = (event: ImageLogEvent) => {
+		io.to(`worker:${event.workerId}`).emit('image-log', event);
+	};
 	bus.on('changed', onChanged);
 	bus.on('log', onLog);
+	bus.on('image-log', onImageLog);
 	const refresh = setInterval(() => void broadcast(), REFRESH_MS);
 
 	io.on('connection', (socket) => {
@@ -79,6 +86,12 @@ export function attachLive(app: FastifyInstance): Server {
 		socket.on('log:unsubscribe', (jobId: unknown) => {
 			if (typeof jobId === 'string') void socket.leave(`job:${jobId}`);
 		});
+		socket.on('image-log:subscribe', (workerId: unknown) => {
+			if (typeof workerId === 'string' && /^[0-9]+$/.test(workerId)) void socket.join(`worker:${workerId}`);
+		});
+		socket.on('image-log:unsubscribe', (workerId: unknown) => {
+			if (typeof workerId === 'string') void socket.leave(`worker:${workerId}`);
+		});
 	});
 
 	// Fastify closes the HTTP server; here we only disconnect the clients and stop the timers.
@@ -87,6 +100,7 @@ export function attachLive(app: FastifyInstance): Server {
 		if (pending) clearTimeout(pending);
 		bus.off('changed', onChanged);
 		bus.off('log', onLog);
+		bus.off('image-log', onImageLog);
 		io.disconnectSockets(true);
 	});
 

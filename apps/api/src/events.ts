@@ -10,7 +10,18 @@ export interface LogEvent {
 	text: string;
 }
 
+export interface ImageLogEvent {
+	workerId: string;
+	seq: number;
+	text: string;
+}
+
 export const bus = new EventEmitter();
+
+/** A new chunk of a worker's build image preparation log arrived. */
+export function notifyImageLog(event: ImageLogEvent): void {
+	bus.emit('image-log', event);
+}
 
 /** The state of jobs or workers changed. */
 export function notifyChanged(): void {

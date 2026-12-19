@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "workspaces": [
+    "packages/selection",
     "apps/admin",
     "apps/api",
     "apps/client",
@@ -12,8 +13,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "typecheck": "npm run typecheck --workspaces --if-present",
-    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run build --workspace @inav-cloud-build/selection && npm run typecheck --workspaces --if-present",
+    "test": "npm run build --workspace @inav-cloud-build/selection && npm run test --workspaces --if-present",
     "build": "npm run build --workspaces --if-present"
   }
 }

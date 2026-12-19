@@ -1,7 +1,8 @@
 # Loaded by cmake right after INAV's project() call (CMAKE_PROJECT_INCLUDE, see Dockerfile).
 #
 # Every firmware built by this service is compiled with CLOUD_BUILD defined, plus one
-# -D<TAG> for each build tag of the job. The tags differ from job to job while cmake is
+# -D<TAG> (or -D<TAG>=<number>) for each build tag of the job and -DCLOUD_HASH=<8 hex digits>,
+# the start of the hash of the build. The tags differ from job to job while cmake is
 # configured only once per image, so they are not baked into the build files: the
 # compiler reads them from a response file (@file) that icb-build writes before it
 # starts ninja.

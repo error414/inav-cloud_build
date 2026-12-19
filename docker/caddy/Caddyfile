@@ -39,8 +39,21 @@
 		reverse_proxy admin:5173
 	}
 
-	# Public client (Vite with HMR in dev, static files in production)
+	# Client (Vite with HMR in dev, static files in production). Only for a signed-in admin:
+	# every request is first checked with the API, the same way as for Adminer, and a browser
+	# that is not signed in is sent to the admin sign-in page, which then sends it back.
+	# The API under /api stays public.
 	handle {
+		forward_auth api:3000 {
+			uri /api/admin/me
+			# The WebSocket of Vite HMR is checked as a plain request; the API would drop an upgrade.
+			header_up -Upgrade
+			header_up -Connection
+			@signed_out status 401
+			handle_response @signed_out {
+				redir * /admin/?next={http.request.orig_uri.path} 302
+			}
+		}
 		reverse_proxy client:5174
 	}
 }

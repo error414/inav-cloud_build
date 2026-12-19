@@ -10,10 +10,19 @@ import {
 	findReadyRelease,
 	findReleaseTarget,
 	listReadyReleases,
+	listReleaseCodes,
 	listReleaseTargets,
 } from '../services/catalog.js';
-import { GroupSelectionSchema, TagVisibilitySchema } from '../services/importer.js';
-import { createJob, getJob, getJobDownload, getJobLog, getJobLogKey } from '../services/jobs.js';
+import {
+	GroupSelectionSchema,
+	TagCodeSchema,
+	TagMaxSchema,
+	TagMinSchema,
+	TagTypeSchema,
+	TagValueSchema,
+	TagVisibilitySchema,
+} from '../services/importer.js';
+import { createJob, getJob, getJobDownload, getJobLog, getJobLogKey, getJobLogText } from '../services/jobs.js';
 
 const Nullable = <T extends TSchema>(schema: T) => Type.Union([schema, Type.Null()]);
 
@@ -33,6 +42,14 @@ const TagSchema = Type.Object({
 	dependsOn: Type.Array(Type.String(), {
 		description: 'For visible = depends: the tag can be selected while at least one of these tags is selected',
 	}),
+	requires: Type.Array(Type.String(), {
+		description: 'Tags that are selected, and cannot be deselected, while this tag is selected',
+	}),
+	type: TagTypeSchema,
+	value: TagValueSchema,
+	min: TagMinSchema,
+	max: TagMaxSchema,
+	code: TagCodeSchema,
 });
 
 const GroupSchema = Type.Object({
@@ -64,7 +81,9 @@ const JobSchema = Type.Object({
 	queuePosition: Nullable(Type.Integer({ description: 'Position in the queue (1 = next)' })),
 	release: Type.String(),
 	target: Type.String(),
-	tags: Type.Array(Type.String()),
+	tags: Type.Array(Type.String(), {
+		description: 'What the job is built with; a number tag is listed with its number, as "KEY=5"',
+	}),
 	error: Nullable(Type.String()),
 	createdAt: Type.String({ format: 'date-time' }),
 	startedAt: Nullable(Type.String({ format: 'date-time' })),
@@ -117,13 +136,42 @@ export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
 	);
 
 	app.get(
+		'/api/releases/:release/codes',
+		{
+			schema: {
+				summary: 'Codes of the compile tags of a release',
+				description:
+					'Every tag of the release that carries a code, sorted by code, whichever targets have it. A code is a ' +
+					'number from 1 to 65535 that stands for the tag and is unique within the release. The firmware build ' +
+					'reads this list to generate the .h and .c files that map codes to tags.',
+				tags: ['releases'],
+				params: ReleaseParams,
+				response: {
+					200: Type.Object({
+						release: Type.String(),
+						tags: Type.Array(Type.Object({ key: Type.String(), code: Type.Integer() })),
+					}),
+					404: ErrorSchema,
+				},
+			},
+		},
+		async (request) => {
+			const release = await findReadyRelease(pool, request.params.release);
+			if (!release) throw new HttpError(404, `Release "${request.params.release}" does not exist`);
+			return { release: release.name, tags: await listReleaseCodes(pool, release.id) };
+		},
+	);
+
+	app.get(
 		'/api/releases/:release/targets/:target',
 		{
 			schema: {
 				summary: 'Groups of compile tags the target offers',
 				description:
-					'A group says how many of its tags have to be selected; a tag says whether it is offered always, never ' +
-					'(it then follows its default) or only together with other tags. POST /api/jobs checks the same rules.',
+					'Only the tags the target has. A group says how many of its tags have to be selected; a tag says whether it ' +
+					'is offered always, never (it then follows its default) or only together with other tags, and which tags ' +
+					'it requires. A tag of type int carries a whole number within min and max on top of being selected; the ' +
+					'number can be changed also while another tag requires the tag. POST /api/jobs applies the same rules.',
 				tags: ['releases'],
 				params: Type.Object({ release: Type.String(), target: Type.String() }),
 				response: {
@@ -139,15 +187,53 @@ export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
 			if (!target) {
 				throw new HttpError(404, `Release "${release.name}" does not support target "${request.params.target}"`);
 			}
-			const groups = await effectiveGroups(pool, release.id, target.release_target_id);
+			// Only the tags this target has; what they are compiled with stays on the server.
+			const { groups } = await effectiveGroups(pool, release.id, target.release_target_id);
 			return {
 				release: release.name,
 				target: target.name,
 				groups: groups.map((group) => ({
 					...group,
-					tags: group.tags.map(({ compileWith: _compileWith, ...tag }) => tag),
+					tags: group.tags.map(({ compileWith: _compileWith, requiresIfAllowed: _ifAllowed, ...tag }) => tag),
 				})),
 			};
+		},
+	);
+
+	app.get(
+		'/api/releases/:release/targets/:target/codes',
+		{
+			schema: {
+				summary: 'Codes of the compile tags of a target',
+				description:
+					'Every tag the target has that carries a code, hidden tags included, sorted by code. A code is a number ' +
+					'from 1 to 65535 that stands for the tag and is unique within the release. The firmware build reads this ' +
+					'list to write a header that maps codes to features.',
+				tags: ['releases'],
+				params: Type.Object({ release: Type.String(), target: Type.String() }),
+				response: {
+					200: Type.Object({
+						release: Type.String(),
+						target: Type.String(),
+						tags: Type.Array(Type.Object({ key: Type.String(), code: Type.Integer() })),
+					}),
+					404: ErrorSchema,
+				},
+			},
+		},
+		async (request) => {
+			const release = await findReadyRelease(pool, request.params.release);
+			if (!release) throw new HttpError(404, `Release "${request.params.release}" does not exist`);
+			const target = await findReleaseTarget(pool, release.id, request.params.target);
+			if (!target) {
+				throw new HttpError(404, `Release "${release.name}" does not support target "${request.params.target}"`);
+			}
+			const { groups } = await effectiveGroups(pool, release.id, target.release_target_id);
+			const tags = groups
+				.flatMap((group) => group.tags)
+				.flatMap((tag) => (tag.code === null ? [] : [{ key: tag.key, code: tag.code }]))
+				.sort((a, b) => a.code - b.code);
+			return { release: release.name, target: target.name, tags };
 		},
 	);
 
@@ -165,11 +251,14 @@ export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
 					release: Type.String(),
 					target: Type.String(),
 					tags: Type.Optional(
-						Type.Array(Type.String(), {
+						Type.Array(Type.String({ maxLength: 80 }), {
 							maxItems: 200,
 							description:
-								'Selected compile tags. Omitted = the default tags of the target. The selection has to ' +
-								'satisfy the rules of the groups (see GET /api/releases/{release}/targets/{target}).',
+								'Selected compile tags. Omitted = the default tags of the target. A tag of type int may carry its ' +
+								'number as "KEY=5"; without one it takes the number of the tag. Tags required by the selected ' +
+								'ones are added and a dependent tag without the tags it depends on is dropped; the result has to ' +
+								'satisfy the rules of the groups (see GET /api/releases/{release}/targets/{target}). The job ' +
+								'lists the tags it was really built with.',
 						}),
 					),
 				}),
@@ -241,7 +330,8 @@ export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
 				summary: 'Live build log',
 				description:
 					'Returns log chunks with a number greater than `after`. The client polls repeatedly with `after = lastSeq` ' +
-					'until `finished` is set. After completion the whole log can be downloaded from /api/jobs/{id}/log/download.',
+					'until `finished` is set. The chunks are deleted when the job finishes, so the end of the log may not arrive ' +
+					'this way: after completion read the whole log from /api/jobs/{id}/log/text.',
 				tags: ['jobs'],
 				params: JobParams,
 				querystring: Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0, default: 0 })) }),
@@ -260,6 +350,26 @@ export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
 			const log = await getJobLog(request.params.id, request.query.after ?? 0);
 			if (!log) throw new HttpError(404, 'Job does not exist');
 			return log;
+		},
+	);
+
+	app.get(
+		'/api/jobs/:id/log/text',
+		{
+			schema: {
+				summary: 'The whole build log so far as text',
+				tags: ['jobs'],
+				params: JobParams,
+				response: {
+					200: Type.Object({ text: Type.String(), finished: Type.Boolean() }),
+					404: ErrorSchema,
+				},
+			},
+		},
+		async (request) => {
+			const log = await getJobLogText(request.params.id);
+			if (!log) throw new HttpError(404, 'Job does not exist');
+			return { text: log.text, finished: log.finished };
 		},
 	);
 

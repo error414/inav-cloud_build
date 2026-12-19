@@ -36,6 +36,8 @@ services:
           target: /app/apps/admin/index.html
         - action: rebuild
           path: ./package-lock.json
+        - action: rebuild
+          path: ./packages/selection/src
 
   # Public client: pick a version, target and options, download the hex file.
   client:
@@ -54,6 +56,8 @@ services:
           target: /app/apps/client/index.html
         - action: rebuild
           path: ./package-lock.json
+        - action: rebuild
+          path: ./packages/selection/src
 
   api:
     build:
@@ -93,6 +97,8 @@ services:
           target: /app/apps/api/migrations
         - action: rebuild
           path: ./package-lock.json
+        - action: rebuild
+          path: ./packages/selection/src
 
   postgres:
     image: postgres:17-alpine

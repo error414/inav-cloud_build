@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { errorMessage } from './api';
 import type { Tone } from './format';
 
@@ -37,6 +38,50 @@ export function Meter({ label, used, text }: { label: string; used: number | nul
 				<div className={`meter-fill meter-${tone}`} style={{ width: `${percent}%` }} />
 			</div>
 		</div>
+	);
+}
+
+/**
+ * A window over the page. What is edited inside applies straight away, like anywhere else
+ * in a form; Close, Escape or a click outside only puts the window away.
+ */
+export function Modal({ title, onClose, children }: { title: ReactNode; onClose: () => void; children: ReactNode }) {
+	const closeRef = useRef(onClose);
+	closeRef.current = onClose;
+	const box = useRef<HTMLDivElement>(null);
+
+	useEffect(() => {
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') closeRef.current();
+		};
+		window.addEventListener('keydown', onKey);
+		// Keyboard users land in the window, and get back to where they were when it closes.
+		const before = document.activeElement as HTMLElement | null;
+		if (!box.current?.contains(document.activeElement)) box.current?.focus();
+		return () => {
+			window.removeEventListener('keydown', onKey);
+			before?.focus?.();
+		};
+	}, []);
+
+	return createPortal(
+		<div
+			className="modal-backdrop"
+			onMouseDown={(event) => {
+				if (event.target === event.currentTarget) onClose();
+			}}
+		>
+			<div className="modal" role="dialog" aria-modal="true" tabIndex={-1} ref={box}>
+				<div className="modal-head">
+					<h3>{title}</h3>
+					<button type="button" className="btn btn-small" onClick={onClose}>
+						Close
+					</button>
+				</div>
+				<div className="modal-body">{children}</div>
+			</div>
+		</div>,
+		document.body,
 	);
 }
 

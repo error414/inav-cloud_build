@@ -3,6 +3,82 @@ import { ApiError, api, sleep } from './api.js';
 const FLUSH_INTERVAL_MS = 500;
 const FLUSH_LINES = 50;
 
+const IMAGE_LOG_MAX_BYTES = 1024 * 1024;
+const IMAGE_LOG_SEND_ATTEMPTS = 5;
+
+/**
+ * Sends the output of one build image preparation (outside any job) to the API in batches.
+ *
+ * The API keeps one such log per worker and the batch number 1 starts a new one, so nothing is sent
+ * (and the previous log stays) until the first line. Unlike a job log it is only informative:
+ * a batch the API does not take after a few attempts is dropped.
+ */
+export class ImageLog {
+	private pending: string[] = [];
+	private bytes = 0;
+	private truncated = false;
+	private seq = 0;
+	private sending: Promise<void> = Promise.resolve();
+	private timer: NodeJS.Timeout | null = null;
+
+	/** A line from `docker build`. */
+	line(text: string): void {
+		this.push(text);
+	}
+
+	/** A line added by the worker itself. */
+	note(text: string): void {
+		this.push(`==> ${text}`);
+	}
+
+	private push(text: string): void {
+		if (this.truncated) return;
+		const size = Buffer.byteLength(text) + 1;
+		if (this.bytes + size > IMAGE_LOG_MAX_BYTES) {
+			this.truncated = true;
+			text = `==> Log exceeded ${Math.round(IMAGE_LOG_MAX_BYTES / 1024)} kB, the rest of the output is not recorded.`;
+		}
+		this.bytes += size;
+		this.pending.push(text);
+
+		if (this.pending.length >= FLUSH_LINES) {
+			this.flush();
+		} else if (!this.timer) {
+			this.timer = setTimeout(() => this.flush(), FLUSH_INTERVAL_MS);
+		}
+	}
+
+	private flush(): void {
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = null;
+		}
+		if (this.pending.length === 0) return;
+		const text = `${this.pending.join('\n')}\n`;
+		this.pending = [];
+		const seq = ++this.seq;
+		this.sending = this.sending.then(() => this.send(seq, text));
+	}
+
+	private async send(seq: number, text: string): Promise<void> {
+		for (let attempt = 1; attempt <= IMAGE_LOG_SEND_ATTEMPTS; attempt++) {
+			try {
+				await api('/api/worker/image-log', { seq, text });
+				return;
+			} catch (err) {
+				if (err instanceof ApiError && err.status < 500) return; // the API will never accept this batch
+				if (attempt < IMAGE_LOG_SEND_ATTEMPTS) await sleep(Math.min(1000 * attempt, 5000));
+			}
+		}
+	}
+
+	/** Sends the rest and waits for it (at most `timeoutMs`). */
+	async drain(timeoutMs = 20_000): Promise<void> {
+		this.flush();
+		await Promise.race([this.sending, sleep(timeoutMs)]);
+	}
+}
+
 /**
  * Collects the log lines of one job and sends them to the API in batches.
  *

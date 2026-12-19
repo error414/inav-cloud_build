@@ -466,6 +466,41 @@ input[type='search']:focus {
 	min-width: 0;
 }
 
+/* The number of a number tag, at the right edge of its row (or under the drop-down). */
+.tag input.tag-number,
+.tag-select input.tag-number {
+	flex: none;
+	width: 6.5rem;
+	height: auto;
+	min-height: 2.2rem;
+	margin: 0 0 0 auto;
+	padding: 0.25rem 0.5rem;
+	font: inherit;
+	color: var(--text);
+	background: var(--surface);
+	border: 1px solid var(--muted);
+	border-radius: 4px;
+}
+
+.tag-select input.tag-number {
+	margin: 0;
+}
+
+input.tag-number:focus {
+	outline: none;
+	border-color: var(--primary);
+	box-shadow: inset 0 0 0 1px var(--primary);
+}
+
+input.tag-number:disabled {
+	opacity: 0.5;
+}
+
+input.tag-number.invalid {
+	border-color: var(--bad);
+	box-shadow: inset 0 0 0 1px var(--bad);
+}
+
 .tag-text code {
 	color: var(--muted);
 	font-size: 0.75rem;
@@ -508,6 +543,26 @@ input[type='search']:focus {
 .tag-reason {
 	color: var(--muted);
 	font-size: 0.75rem;
+}
+
+/* A dependent tag whose parent is not selected: listed with what it needs, but out of reach. */
+.tag-unavailable {
+	color: var(--muted);
+}
+
+.tag-unavailable:hover {
+	background: none;
+}
+
+/* A tag another selected tag requires: selected and not to be changed. */
+.tag-locked .tag-reason:first-of-type {
+	color: var(--text);
+	font-weight: 500;
+}
+
+.tag-unavailable,
+.tag-locked {
+	cursor: default;
 }
 
 /* A group with exactly one choice is a drop-down instead of check boxes. */
