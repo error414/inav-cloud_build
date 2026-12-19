@@ -1,0 +1,140 @@
+# All services in one place. Configuration comes from .env, optional services
+# are enabled via COMPOSE_PROFILES there as well. Run it through ./ctl.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+      - "${HTTPS_PORT:-8443}:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      ADMINER_ALLOWED_IPS: ${ADMINER_ALLOWED_IPS:-private_ranges}
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - api
+      - admin
+      - client
+
+  admin:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+      target: ${APP_ENV:-prod}
+    restart: unless-stopped
+    develop:
+      watch:
+        - action: sync
+          path: ./apps/admin/src
+          target: /app/apps/admin/src
+        - action: sync
+          path: ./apps/admin/index.html
+          target: /app/apps/admin/index.html
+        - action: rebuild
+          path: ./package-lock.json
+
+  # Public client: pick a version, target and options, download the hex file.
+  client:
+    build:
+      context: .
+      dockerfile: apps/client/Dockerfile
+      target: ${APP_ENV:-prod}
+    restart: unless-stopped
+    develop:
+      watch:
+        - action: sync
+          path: ./apps/client/src
+          target: /app/apps/client/src
+        - action: sync
+          path: ./apps/client/index.html
+          target: /app/apps/client/index.html
+        - action: rebuild
+          path: ./package-lock.json
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: ${APP_ENV:-prod}
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-prod}
+      API_PORT: 3000
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB}
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      ADMIN_USER: ${ADMIN_USER}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SESSION_SECRET: ${SESSION_SECRET}
+      INAV_REPO_URL: ${INAV_REPO_URL:-https://github.com/iNavFlight/inav.git}
+      S3_ENDPOINT: ${S3_ENDPOINT}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT}
+      S3_REGION: ${S3_REGION}
+      S3_BUCKET: ${S3_BUCKET}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    develop:
+      watch:
+        - action: sync
+          path: ./apps/api/src
+          target: /app/apps/api/src
+        - action: sync
+          path: ./apps/api/migrations
+          target: /app/apps/api/migrations
+        - action: rebuild
+          path: ./package-lock.json
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Optional DB manager: add "adminer" to COMPOSE_PROFILES in .env.
+  adminer:
+    image: adminer:5
+    profiles: ["adminer"]
+    restart: unless-stopped
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+
+  # Test S3 storage (dev profile). Not started in production, which points at a real S3.
+  s3:
+    image: versity/versitygw:latest
+    profiles: ["dev"]
+    restart: unless-stopped
+    command: ["posix", "/data"]
+    environment:
+      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY}
+      ROOT_SECRET_KEY: ${S3_SECRET_KEY}
+    ports:
+      - "${S3_HOST_PORT:-7070}:7070"
+    volumes:
+      - s3-data:/data
+
+volumes:
+  caddy-data:
+  caddy-config:
+  postgres-data:
+  s3-data:

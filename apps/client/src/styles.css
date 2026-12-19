@@ -1,0 +1,841 @@
+/*
+ * Material Design look: a coloured app bar, elevated cards, outlined fields, chips,
+ * contained buttons. Colours are taken from the Material palette (700/800 shades on
+ * light, 200/300 shades on dark) and each has one job, so they stay easy to tell apart:
+ *   blue = primary actions and selection, teal = the chosen target,
+ *   green = success, red = failure, orange = waiting and warnings,
+ *   plus a rotating set of hues that marks the option groups.
+ */
+
+:root {
+	color-scheme: light dark;
+
+	--bg: #f1f3f4;
+	--surface: #ffffff;
+	--surface-2: #f8f9fa;
+	--border: #dadce0;
+	--text: #202124;
+	--muted: #5f6368;
+
+	--primary: #1976d2; /* Blue 700 */
+	--primary-strong: #1565c0; /* Blue 800 */
+	--on-primary: #ffffff;
+	--appbar: #1565c0;
+	--on-appbar: #ffffff;
+	--secondary: #00796b; /* Teal 700 */
+	--ok: #2e7d32; /* Green 800 */
+	--on-ok: #ffffff;
+	--bad: #c62828; /* Red 800 */
+	--warn: #e65100; /* Orange 900 */
+
+	--g1: #1976d2; /* Blue 700 */
+	--g2: #00796b; /* Teal 700 */
+	--g3: #5e35b1; /* Deep Purple 600 */
+	--g4: #e65100; /* Orange 900 */
+	--g5: #c2185b; /* Pink 700 */
+	--g6: #2e7d32; /* Green 800 */
+	--g7: #6d4c41; /* Brown 600 */
+	--g8: #3949ab; /* Indigo 600 */
+
+	--log-bg: #263238; /* Blue Grey 900 */
+	--log-text: #eceff1;
+
+	--shadow-1: 0 1px 2px rgb(60 64 67 / 30%), 0 1px 3px 1px rgb(60 64 67 / 15%);
+	--shadow-2: 0 1px 3px rgb(60 64 67 / 30%), 0 4px 8px 3px rgb(60 64 67 / 15%);
+	--radius: 8px;
+
+	font-family: Roboto, 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
+	font-size: 14px;
+	line-height: 1.5;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #121212;
+		--surface: #1e1e1e;
+		--surface-2: #272727;
+		--border: #3c4043;
+		--text: #e8eaed;
+		--muted: #9aa0a6;
+
+		--primary: #90caf9; /* Blue 200 */
+		--primary-strong: #bbdefb; /* Blue 100 */
+		--on-primary: #0d2b45;
+		--appbar: #272727;
+		--on-appbar: #e8eaed;
+		--secondary: #80cbc4; /* Teal 200 */
+		--ok: #81c784; /* Green 300 */
+		--on-ok: #10240f;
+		--bad: #ef9a9a; /* Red 200 */
+		--warn: #ffb74d; /* Orange 300 */
+
+		--g1: #90caf9;
+		--g2: #80cbc4;
+		--g3: #b39ddb;
+		--g4: #ffb74d;
+		--g5: #f48fb1;
+		--g6: #a5d6a7;
+		--g7: #bcaaa4;
+		--g8: #9fa8da;
+
+		--log-bg: #0f1418;
+
+		--shadow-1: 0 1px 2px rgb(0 0 0 / 60%), 0 1px 3px 1px rgb(0 0 0 / 30%);
+		--shadow-2: 0 1px 3px rgb(0 0 0 / 60%), 0 4px 8px 3px rgb(0 0 0 / 30%);
+	}
+}
+
+* {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--text);
+}
+
+h1 {
+	font-size: 1.5rem;
+	font-weight: 500;
+	line-height: 1.3;
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+h2 {
+	font-size: 1.125rem;
+	font-weight: 500;
+	margin: 0;
+}
+
+a {
+	color: var(--primary);
+}
+
+.muted {
+	color: var(--muted);
+}
+
+.small {
+	font-size: 0.85rem;
+}
+
+code {
+	font-family: 'Roboto Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+	font-size: 0.85em;
+}
+
+select:focus-visible,
+input:focus-visible,
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible {
+	outline: 2px solid var(--primary);
+	outline-offset: 2px;
+}
+
+/* --- App bar and page layout ------------------------------------------------ */
+
+.appbar {
+	position: sticky;
+	top: 0;
+	z-index: 10;
+	background: var(--appbar);
+	color: var(--on-appbar);
+	box-shadow: var(--shadow-2);
+}
+
+.appbar-inner,
+.page {
+	width: 100%;
+	max-width: 2200px;
+	margin: 0 auto;
+	padding-inline: clamp(1rem, 3vw, 2.5rem);
+}
+
+.appbar-inner {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.25rem 1rem;
+	min-height: 52px;
+	padding-block: 0.5rem;
+}
+
+.brand {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	font-size: 1.25rem;
+	font-weight: 500;
+	letter-spacing: 0.01em;
+	color: inherit;
+	text-decoration: none;
+}
+
+.brand-mark {
+	display: grid;
+	place-items: center;
+	width: 2.25rem;
+	height: 2.25rem;
+	border-radius: 50%;
+	background: rgb(255 255 255 / 18%);
+}
+
+.appbar-sub {
+	opacity: 0.85;
+	font-size: 0.95rem;
+}
+
+.appbar-spacer {
+	flex: 1;
+}
+
+.appbar-link {
+	padding: 0.5rem 0.9rem;
+	font-size: 0.875rem;
+	font-weight: 500;
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	color: inherit;
+	text-decoration: none;
+	border-radius: 4px;
+}
+
+.appbar-link:hover {
+	background: rgb(255 255 255 / 14%);
+}
+
+.page {
+	padding-block: 1.5rem 4rem;
+}
+
+.layout {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) clamp(18rem, 22vw, 26rem);
+	gap: 1.25rem;
+	align-items: start;
+}
+
+.layout-main,
+.layout-side {
+	display: grid;
+	gap: 1.25rem;
+	min-width: 0;
+}
+
+.layout-side {
+	position: sticky;
+	top: calc(52px + 1.25rem);
+}
+
+@media (max-width: 900px) {
+	.layout {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.layout-side {
+		position: static;
+	}
+
+	.appbar-sub {
+		display: none;
+	}
+}
+
+.page-title {
+	margin-bottom: 1.25rem;
+}
+
+.page-title p {
+	margin: 0.25rem 0 0;
+}
+
+/* --- Cards ------------------------------------------------------------------ */
+
+.card {
+	background: var(--surface);
+	border-radius: var(--radius);
+	box-shadow: var(--shadow-1);
+	padding: 1.25rem;
+	min-width: 0;
+}
+
+.card-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem 0.9rem;
+	/* As tall as a text button, so the head does not grow when one shows up. */
+	min-height: 2.25rem;
+	margin-bottom: 1.1rem;
+}
+
+.card-head h2 {
+	flex: 1;
+	min-width: 0;
+}
+
+.step-num {
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: 2rem;
+	height: 2rem;
+	border-radius: 50%;
+	font-weight: 500;
+	background: var(--primary);
+	color: var(--on-primary);
+}
+
+.step-num.done {
+	background: var(--ok);
+	color: var(--on-ok);
+}
+
+.step-num.idle {
+	background: var(--border);
+	color: var(--muted);
+}
+
+/* --- Fields, chips ---------------------------------------------------------- */
+
+select,
+input[type='search'] {
+	width: 100%;
+	min-height: 2.6rem;
+	padding: 0.45rem 0.8rem;
+	font: inherit;
+	color: var(--text);
+	background: var(--surface);
+	border: 1px solid var(--muted);
+	border-radius: 4px;
+}
+
+select:hover,
+input[type='search']:hover {
+	border-color: var(--text);
+}
+
+select:focus,
+input[type='search']:focus {
+	outline: none;
+	border-color: var(--primary);
+	box-shadow: inset 0 0 0 1px var(--primary);
+}
+
+.chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+}
+
+.chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4rem;
+	min-height: 2.5rem;
+	padding: 0.35rem 1rem;
+	font: inherit;
+	font-size: 0.95rem;
+	color: var(--text);
+	background: transparent;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+	transition:
+		background 0.15s,
+		border-color 0.15s;
+}
+
+.chip:hover {
+	background: color-mix(in srgb, var(--primary) 10%, transparent);
+	border-color: var(--primary);
+}
+
+.chip.selected {
+	font-weight: 500;
+	color: var(--primary-strong);
+	background: color-mix(in srgb, var(--primary) 16%, transparent);
+	border-color: var(--primary);
+}
+
+.chip-static,
+.chip-static:hover {
+	min-height: 1.9rem;
+	padding: 0.15rem 0.7rem;
+	font-size: 0.8rem;
+	cursor: default;
+	color: var(--muted);
+	background: var(--surface-2);
+	border-color: var(--border);
+}
+
+.target-pick {
+	display: grid;
+	gap: 0.6rem;
+}
+
+/* --- Firmware options ------------------------------------------------------- */
+
+/* Columns, not a grid: groups differ a lot in height and columns pack them without gaps. */
+.groups {
+	columns: 20rem;
+	column-gap: 1rem;
+}
+
+.tag-group {
+	--group: var(--g1);
+	min-width: 0;
+	margin: 0 0 1rem;
+	break-inside: avoid;
+	padding: 0.5rem 0.5rem 0.6rem;
+	border: 1px solid var(--border);
+	border-top: 4px solid var(--group);
+	border-radius: var(--radius);
+}
+
+.tag-group:nth-child(8n + 2) {
+	--group: var(--g2);
+}
+.tag-group:nth-child(8n + 3) {
+	--group: var(--g3);
+}
+.tag-group:nth-child(8n + 4) {
+	--group: var(--g4);
+}
+.tag-group:nth-child(8n + 5) {
+	--group: var(--g5);
+}
+.tag-group:nth-child(8n + 6) {
+	--group: var(--g6);
+}
+.tag-group:nth-child(8n + 7) {
+	--group: var(--g7);
+}
+.tag-group:nth-child(8n + 8) {
+	--group: var(--g8);
+}
+
+.tag-group legend {
+	float: left;
+	width: 100%;
+	padding: 0.35rem 0.5rem 0.5rem;
+	font-size: 0.8rem;
+	font-weight: 500;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--group);
+}
+
+.tag {
+	clear: both;
+	display: flex;
+	align-items: flex-start;
+	gap: 0.75rem;
+	min-height: 2.4rem;
+	padding: 0.4rem 0.5rem;
+	border-radius: 6px;
+	cursor: pointer;
+}
+
+.tag + .tag {
+	margin-top: 0.35rem;
+}
+
+.tag:hover {
+	background: color-mix(in srgb, var(--group) 8%, transparent);
+}
+
+.tag:has(input:checked) {
+	background: color-mix(in srgb, var(--group) 18%, transparent);
+}
+
+.tag input {
+	flex: none;
+	width: 1.15rem;
+	height: 1.15rem;
+	margin: 0.2rem 0 0;
+	accent-color: var(--group);
+}
+
+.tag-text {
+	display: grid;
+	min-width: 0;
+}
+
+.tag-text code {
+	color: var(--muted);
+	font-size: 0.75rem;
+	overflow-wrap: anywhere;
+}
+
+/* Rule of the group, next to its name: "Select one", "Select at least one". */
+.tag-group .rule {
+	float: right;
+	font-weight: 400;
+	letter-spacing: 0;
+	text-transform: none;
+	color: var(--muted);
+}
+
+.tag-group .rule-missing {
+	color: var(--warn);
+	font-weight: 500;
+}
+
+/* A group whose rule is not met yet. */
+.tag-group-missing {
+	border-color: var(--warn);
+	border-top-color: var(--warn);
+}
+
+.group-description {
+	clear: both;
+	margin: 0;
+	padding: 0 0.5rem 0.4rem;
+}
+
+/* A tag that is on screen only because another one is selected. */
+.tag-dependent {
+	margin-left: 1rem;
+	border-left: 2px solid var(--group);
+	border-radius: 0 6px 6px 0;
+}
+
+.tag-reason {
+	color: var(--muted);
+	font-size: 0.75rem;
+}
+
+/* A group with exactly one choice is a drop-down instead of check boxes. */
+.tag-select {
+	clear: both;
+	display: grid;
+	gap: 0.35rem;
+	padding: 0.2rem 0.5rem 0.3rem;
+}
+
+.tag-select select {
+	width: 100%;
+	accent-color: var(--group);
+}
+
+/* --- Buttons ---------------------------------------------------------------- */
+
+.btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.5rem;
+	min-height: 2.75rem;
+	padding: 0.5rem 1.5rem;
+	font: inherit;
+	font-size: 0.9rem;
+	font-weight: 500;
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	text-decoration: none;
+	color: var(--primary);
+	background: transparent;
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+	transition:
+		background 0.15s,
+		box-shadow 0.15s;
+}
+
+.btn:hover {
+	background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+
+.btn-primary {
+	color: var(--on-primary);
+	background: var(--primary);
+	border-color: transparent;
+	box-shadow: var(--shadow-1);
+}
+
+.btn-primary:hover {
+	background: var(--primary-strong);
+	box-shadow: var(--shadow-2);
+}
+
+.btn-ok,
+.btn-ok:hover {
+	color: var(--on-ok);
+	background: var(--ok);
+	border-color: transparent;
+	box-shadow: var(--shadow-1);
+	text-transform: none;
+	letter-spacing: 0.01em;
+	font-size: 1rem;
+}
+
+.btn-ok:hover {
+	filter: brightness(1.1);
+	box-shadow: var(--shadow-2);
+}
+
+.btn-wide {
+	width: 100%;
+}
+
+.btn:disabled {
+	color: var(--muted);
+	background: var(--border);
+	box-shadow: none;
+	cursor: not-allowed;
+}
+
+.btn-text {
+	min-height: 2.25rem;
+	padding: 0.25rem 0.75rem;
+	font: inherit;
+	font-size: 0.85rem;
+	font-weight: 500;
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	color: var(--primary);
+	background: none;
+	border: 0;
+	border-radius: 4px;
+	cursor: pointer;
+}
+
+.btn-text:hover {
+	background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+
+/* --- Summary ---------------------------------------------------------------- */
+
+.details {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr);
+	gap: 0.5rem 1.25rem;
+	margin: 0 0 1.25rem;
+}
+
+.details dt {
+	color: var(--muted);
+}
+
+.details dd {
+	margin: 0;
+	min-width: 0;
+	font-weight: 500;
+	overflow-wrap: anywhere;
+}
+
+.details dd.plain {
+	font-weight: 400;
+}
+
+.hash {
+	font-size: 0.78rem;
+	font-weight: 400;
+	color: var(--muted);
+}
+
+.hint {
+	margin: 0.75rem 0 0;
+	text-align: center;
+}
+
+.alert {
+	padding: 0.75rem 1rem;
+	margin: 0 0 1rem;
+	border-radius: 4px;
+	border-left: 4px solid currentColor;
+	overflow-wrap: anywhere;
+}
+
+.alert-bad {
+	color: var(--bad);
+	background: color-mix(in srgb, var(--bad) 12%, transparent);
+}
+
+.alert-warn {
+	color: var(--warn);
+	background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+.recent {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.recent li {
+	border-top: 1px solid var(--border);
+}
+
+.recent li:first-child {
+	border-top: 0;
+}
+
+.recent a {
+	display: grid;
+	gap: 0.1rem;
+	padding: 0.6rem 0.5rem;
+	margin-inline: -0.5rem;
+	border-radius: 6px;
+	text-decoration: none;
+	font-weight: 500;
+}
+
+.recent a:hover {
+	background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+
+.recent a span {
+	font-weight: 400;
+	font-size: 0.85rem;
+}
+
+/* --- Build status ----------------------------------------------------------- */
+
+.status {
+	--tone: var(--primary);
+	padding: 0;
+	overflow: hidden;
+}
+
+.status-queued {
+	--tone: var(--warn);
+}
+.status-ok {
+	--tone: var(--ok);
+}
+.status-bad {
+	--tone: var(--bad);
+}
+.status-gone {
+	--tone: var(--muted);
+}
+
+.status-banner {
+	display: flex;
+	align-items: center;
+	gap: 1rem;
+	padding: 1.25rem 1.5rem;
+	border-top: 6px solid var(--tone);
+	background: color-mix(in srgb, var(--tone) 12%, transparent);
+}
+
+.status-icon {
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: 3rem;
+	height: 3rem;
+	border-radius: 50%;
+	font-size: 1.5rem;
+	line-height: 1;
+	color: var(--surface);
+	background: var(--tone);
+}
+
+.status-title {
+	font-size: 1.35rem;
+	font-weight: 500;
+	color: var(--tone);
+	overflow-wrap: anywhere;
+}
+
+.status-body {
+	padding: 1.5rem;
+}
+
+.status-body > :last-child {
+	margin-bottom: 0;
+}
+
+.progress {
+	height: 0.5rem;
+	margin: 0 0 0.5rem;
+	background: color-mix(in srgb, var(--tone) 24%, transparent);
+	border-radius: 999px;
+	overflow: hidden;
+}
+
+.progress > div {
+	height: 100%;
+	background: var(--tone);
+	border-radius: 999px;
+	transition: width 0.4s ease;
+}
+
+.progress.indeterminate > div {
+	width: 35%;
+	animation: slide 1.4s ease-in-out infinite;
+}
+
+@keyframes slide {
+	from {
+		transform: translateX(-100%);
+	}
+	to {
+		transform: translateX(290%);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.progress.indeterminate > div {
+		animation: none;
+		width: 100%;
+		opacity: 0.4;
+	}
+
+	* {
+		transition: none !important;
+	}
+}
+
+.progress-row {
+	display: flex;
+	justify-content: space-between;
+	align-items: baseline;
+	gap: 1rem;
+	margin-bottom: 1rem;
+}
+
+.percent {
+	font-size: 1.5rem;
+	font-weight: 500;
+	color: var(--tone);
+}
+
+.actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem;
+	margin: 0 0 1.25rem;
+}
+
+/* --- Log -------------------------------------------------------------------- */
+
+summary {
+	font-size: 1.125rem;
+	font-weight: 500;
+	cursor: pointer;
+}
+
+.log {
+	height: min(60vh, 36rem);
+	margin: 1rem 0 0;
+	padding: 1rem;
+	overflow: auto;
+	font-family: 'Roboto Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+	font-size: 0.8rem;
+	line-height: 1.45;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	color: var(--log-text);
+	background: var(--log-bg);
+	border-radius: var(--radius);
+}

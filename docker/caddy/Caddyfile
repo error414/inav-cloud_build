@@ -1,0 +1,46 @@
+{
+	admin off
+}
+
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	# API including Swagger (/api/docs)
+	handle /api/* {
+		reverse_proxy api:3000
+	}
+
+	# Live data for the admin
+	handle /socket.io/* {
+		reverse_proxy api:3000
+	}
+
+	# Adminer – runs only with the "adminer" profile, otherwise 502.
+	# Only for a signed-in admin from an allowed address: every request is first checked
+	# with the API (the admin session cookie), and a browser that is not signed in is sent
+	# to the admin sign-in page. Adminer then still asks for the database password.
+	redir /adminer /adminer/
+	handle_path /adminer/* {
+		@denied not remote_ip {$ADMINER_ALLOWED_IPS:private_ranges}
+		respond @denied 403
+		forward_auth api:3000 {
+			uri /api/admin/me
+			@signed_out status 401
+			handle_response @signed_out {
+				redir * /admin/ 302
+			}
+		}
+		reverse_proxy adminer:8080
+	}
+
+	# Admin (Vite with HMR in dev, static files in production)
+	redir /admin /admin/
+	handle /admin/* {
+		reverse_proxy admin:5173
+	}
+
+	# Public client (Vite with HMR in dev, static files in production)
+	handle {
+		reverse_proxy client:5174
+	}
+}

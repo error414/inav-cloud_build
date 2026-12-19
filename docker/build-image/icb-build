@@ -1,0 +1,43 @@
+#!/bin/sh
+# Builds one target with the job's build tags and copies the hex file to /out.
+# Runs inside the build container.
+set -eu
+
+TARGET="${1:?Usage: icb-build <TARGET>}"
+
+case "$TARGET" in
+	*[!A-Za-z0-9_]*)
+		echo "Invalid target name: $TARGET" >&2
+		exit 2
+		;;
+esac
+
+# Build tags of the job (ICB_TAGS, separated by spaces) become -D<TAG> for the compiler.
+# They go into the response file that cloud-build.cmake put on every compile command.
+DEFINES=/home/builder/icb-defines.rsp
+: > "$DEFINES"
+for tag in ${ICB_TAGS:-}; do
+	case "$tag" in
+		[!A-Za-z_]* | *[!A-Za-z0-9_]*)
+			echo "Invalid build tag: $tag (letters, digits and underscores only, not starting with a digit)" >&2
+			exit 2
+			;;
+	esac
+	echo "-D$tag" >> "$DEFINES"
+done
+echo "Compiler definitions: CLOUD_BUILD ${ICB_TAGS:-}"
+
+cd /inav/build
+ninja "$TARGET"
+
+found=0
+for file in /inav/build/*_"$TARGET".hex; do
+	[ -f "$file" ] || continue
+	cp "$file" /out/
+	found=1
+done
+
+if [ "$found" -eq 0 ]; then
+	echo "The build finished without errors, but no hex file was produced for $TARGET." >&2
+	exit 3
+fi

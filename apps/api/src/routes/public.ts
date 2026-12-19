@@ -1,0 +1,286 @@
+import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
+import { Type, type TSchema } from 'typebox';
+import { pool } from '../db.js';
+import { ErrorSchema, HttpError } from '../errors.js';
+import { notifyChanged } from '../events.js';
+import { rateLimitKey } from '../ip.js';
+import { presignDownload } from '../s3.js';
+import {
+	effectiveGroups,
+	findReadyRelease,
+	findReleaseTarget,
+	listReadyReleases,
+	listReleaseTargets,
+} from '../services/catalog.js';
+import { GroupSelectionSchema, TagVisibilitySchema } from '../services/importer.js';
+import { createJob, getJob, getJobDownload, getJobLog, getJobLogKey } from '../services/jobs.js';
+
+const Nullable = <T extends TSchema>(schema: T) => Type.Union([schema, Type.Null()]);
+
+export { JobSchema };
+
+const ReleaseSchema = Type.Object({
+	name: Type.String(),
+	gitRef: Type.String(),
+	commit: Type.String(),
+});
+
+const TagSchema = Type.Object({
+	key: Type.String(),
+	description: Type.String(),
+	default: Type.Boolean({ description: 'Used when the client sends no tags' }),
+	visible: TagVisibilitySchema,
+	dependsOn: Type.Array(Type.String(), {
+		description: 'For visible = depends: the tag can be selected while at least one of these tags is selected',
+	}),
+});
+
+const GroupSchema = Type.Object({
+	name: Type.String(),
+	description: Type.String(),
+	selection: GroupSelectionSchema,
+	tags: Type.Array(TagSchema),
+});
+
+const JobSchema = Type.Object({
+	id: Type.String({ format: 'uuid' }),
+	status: Type.Union([Type.Literal('queued'), Type.Literal('running'), Type.Literal('finished')]),
+	result: Nullable(
+		Type.Union(
+			[
+				Type.Literal('ok'),
+				Type.Literal('failed'),
+				Type.Literal('timeout'),
+				Type.Literal('worker_lost'),
+				Type.Literal('canceled'),
+				Type.Literal('expired'),
+			],
+			{ description: 'How the job ended; null until it has ended' },
+		),
+	),
+	cached: Type.Boolean({ description: 'The hex was returned from the cache without a build' }),
+	progress: Type.Integer({ minimum: 0, maximum: 100 }),
+	stage: Nullable(Type.String({ description: 'What the worker is currently doing: preparing, building, uploading' })),
+	queuePosition: Nullable(Type.Integer({ description: 'Position in the queue (1 = next)' })),
+	release: Type.String(),
+	target: Type.String(),
+	tags: Type.Array(Type.String()),
+	error: Nullable(Type.String()),
+	createdAt: Type.String({ format: 'date-time' }),
+	startedAt: Nullable(Type.String({ format: 'date-time' })),
+	finishedAt: Nullable(Type.String({ format: 'date-time' })),
+	artifact: Nullable(
+		Type.Object({
+			filename: Type.String(),
+			sizeBytes: Type.Integer(),
+			sha256: Type.String(),
+			expiresAt: Type.String({ format: 'date-time' }),
+			downloadUrl: Type.String(),
+		}),
+	),
+});
+
+const ReleaseParams = Type.Object({ release: Type.String() });
+const JobParams = Type.Object({ id: Type.String({ format: 'uuid' }) });
+
+export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
+	app.get(
+		'/api/releases',
+		{
+			schema: {
+				summary: 'Available releases (firmware versions)',
+				tags: ['releases'],
+				response: { 200: Type.Array(ReleaseSchema) },
+			},
+		},
+		async () => {
+			const releases = await listReadyReleases(pool);
+			return releases.map((r) => ({ name: r.name, gitRef: r.git_ref, commit: r.commit_sha }));
+		},
+	);
+
+	app.get(
+		'/api/releases/:release/targets',
+		{
+			schema: {
+				summary: 'Targets supported by the release',
+				tags: ['releases'],
+				params: ReleaseParams,
+				response: { 200: Type.Array(Type.String()), 404: ErrorSchema },
+			},
+		},
+		async (request) => {
+			const release = await findReadyRelease(pool, request.params.release);
+			if (!release) throw new HttpError(404, `Release "${request.params.release}" does not exist`);
+			return listReleaseTargets(pool, release.id);
+		},
+	);
+
+	app.get(
+		'/api/releases/:release/targets/:target',
+		{
+			schema: {
+				summary: 'Groups of compile tags the target offers',
+				description:
+					'A group says how many of its tags have to be selected; a tag says whether it is offered always, never ' +
+					'(it then follows its default) or only together with other tags. POST /api/jobs checks the same rules.',
+				tags: ['releases'],
+				params: Type.Object({ release: Type.String(), target: Type.String() }),
+				response: {
+					200: Type.Object({ release: Type.String(), target: Type.String(), groups: Type.Array(GroupSchema) }),
+					404: ErrorSchema,
+				},
+			},
+		},
+		async (request) => {
+			const release = await findReadyRelease(pool, request.params.release);
+			if (!release) throw new HttpError(404, `Release "${request.params.release}" does not exist`);
+			const target = await findReleaseTarget(pool, release.id, request.params.target);
+			if (!target) {
+				throw new HttpError(404, `Release "${release.name}" does not support target "${request.params.target}"`);
+			}
+			const groups = await effectiveGroups(pool, release.id, target.release_target_id);
+			return {
+				release: release.name,
+				target: target.name,
+				groups: groups.map((group) => ({
+					...group,
+					tags: group.tags.map(({ compileWith: _compileWith, ...tag }) => tag),
+				})),
+			};
+		},
+	);
+
+	app.post(
+		'/api/jobs',
+		{
+			schema: {
+				summary: 'Request a firmware build',
+				description:
+					'Returns a job. If the hex is in the cache, the job is finished right away (`cached: true`). ' +
+					'If the same build is already queued or running, the existing job is returned. ' +
+					'Poll the status with GET /api/jobs/{id}.',
+				tags: ['jobs'],
+				body: Type.Object({
+					release: Type.String(),
+					target: Type.String(),
+					tags: Type.Optional(
+						Type.Array(Type.String(), {
+							maxItems: 200,
+							description:
+								'Selected compile tags. Omitted = the default tags of the target. The selection has to ' +
+								'satisfy the rules of the groups (see GET /api/releases/{release}/targets/{target}).',
+						}),
+					),
+				}),
+				response: {
+					200: JobSchema,
+					201: JobSchema,
+					400: ErrorSchema,
+					404: ErrorSchema,
+					429: ErrorSchema,
+				},
+			},
+		},
+		async (request, reply) => {
+			const { job, created } = await createJob({
+				release: request.body.release,
+				target: request.body.target,
+				tags: request.body.tags,
+				clientIp: rateLimitKey(request.ip),
+			});
+			notifyChanged();
+			return reply.code(created ? 201 : 200).send(job);
+		},
+	);
+
+	app.get(
+		'/api/jobs/:id',
+		{
+			schema: {
+				summary: 'Job status',
+				tags: ['jobs'],
+				params: JobParams,
+				response: { 200: JobSchema, 404: ErrorSchema },
+			},
+		},
+		async (request) => {
+			const job = await getJob(request.params.id);
+			if (!job) throw new HttpError(404, 'Job does not exist');
+			return job;
+		},
+	);
+
+	app.get(
+		'/api/jobs/:id/download',
+		{
+			schema: {
+				summary: 'Download the hex',
+				description: 'Redirects to a short-lived storage link.',
+				tags: ['jobs'],
+				params: JobParams,
+				response: {
+					302: Type.Null({ description: 'Redirect to the file' }),
+					404: ErrorSchema,
+					410: ErrorSchema,
+				},
+			},
+		},
+		async (request, reply) => {
+			const download = await getJobDownload(request.params.id);
+			if (download === undefined) throw new HttpError(404, 'Job does not exist');
+			if (download === null) throw new HttpError(410, 'The job has no hex (the build did not succeed or the file has already expired)');
+			return reply.redirect(await presignDownload(download.s3Key, { filename: download.filename }), 302);
+		},
+	);
+
+	app.get(
+		'/api/jobs/:id/log',
+		{
+			schema: {
+				summary: 'Live build log',
+				description:
+					'Returns log chunks with a number greater than `after`. The client polls repeatedly with `after = lastSeq` ' +
+					'until `finished` is set. After completion the whole log can be downloaded from /api/jobs/{id}/log/download.',
+				tags: ['jobs'],
+				params: JobParams,
+				querystring: Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0, default: 0 })) }),
+				response: {
+					200: Type.Object({
+						chunks: Type.Array(Type.Object({ seq: Type.Integer(), text: Type.String() })),
+						lastSeq: Type.Integer(),
+						finished: Type.Boolean(),
+						archived: Type.Boolean(),
+					}),
+					404: ErrorSchema,
+				},
+			},
+		},
+		async (request) => {
+			const log = await getJobLog(request.params.id, request.query.after ?? 0);
+			if (!log) throw new HttpError(404, 'Job does not exist');
+			return log;
+		},
+	);
+
+	app.get(
+		'/api/jobs/:id/log/download',
+		{
+			schema: {
+				summary: 'The whole log of a finished build',
+				tags: ['jobs'],
+				params: JobParams,
+				response: {
+					302: Type.Null({ description: 'Redirect to the file' }),
+					404: ErrorSchema,
+				},
+			},
+		},
+		async (request, reply) => {
+			const key = await getJobLogKey(request.params.id);
+			if (key === undefined) throw new HttpError(404, 'Job does not exist');
+			if (key === null) throw new HttpError(404, 'The log is not stored yet (the job is still running or has no log)');
+			return reply.redirect(await presignDownload(key, { contentType: 'text/plain; charset=utf-8' }), 302);
+		},
+	);
+};

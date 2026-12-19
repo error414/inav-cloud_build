@@ -1,0 +1,56 @@
+{
+  "releases": [
+    {
+      "name": "9.0.0",
+      "gitRef": "9.0.0",
+      "status": "ready",
+      "groups": [
+        {
+          "name": "GPS",
+          "description": "Protocol of the GPS receiver",
+          "selection": "only_one",
+          "tags": [
+            { "key": "GPS_UBLOX", "description": "u-blox", "default": true, "compileWith": "USE_GPS, USE_GPS_PROTO_UBLOX" },
+            { "key": "GPS_MSP", "description": "MSP GPS", "compileWith": "USE_GPS, USE_GPS_PROTO_MSP" }
+          ]
+        },
+        {
+          "name": "Sensors",
+          "selection": "at_least_one",
+          "tags": [
+            { "key": "USE_MAG", "description": "Compass", "default": true },
+            { "key": "USE_BARO", "description": "Barometer", "default": true },
+            {
+              "key": "USE_MAG_QMC5883",
+              "description": "QMC5883 compass driver",
+              "default": true,
+              "visible": "depends",
+              "dependsOn": ["USE_MAG"]
+            }
+          ]
+        },
+        {
+          "name": "Peripherals",
+          "tags": [
+            { "key": "USE_OSD", "description": "On-screen display", "default": true },
+            { "key": "USE_PITOT", "description": "Pitot tube" },
+            { "key": "CLOUD_USE_TELEMETRY", "description": "Always compiled in, never shown", "default": true, "visible": "never" }
+          ]
+        }
+      ],
+      "targets": [
+        "MATEKF405",
+        "MATEKF722",
+        {
+          "name": "SPEEDYBEEF405V3",
+          "tags": [
+            { "key": "USE_MAG", "allowed": false },
+            { "key": "USE_PITOT", "default": true },
+            { "key": "USE_OSD", "default": false }
+          ]
+        },
+        { "name": "KAKUTEH7", "enabled": false }
+      ]
+    }
+  ]
+}
