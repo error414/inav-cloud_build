@@ -409,8 +409,13 @@ export async function appendLog(
 	});
 }
 
-function hexKey(cacheKey: string): string {
-	return `hex/${cacheKey}.hex`;
+/**
+ * Every job uploads its hex to its own file. A rebuild of the same cache key therefore never writes
+ * over the file of the hex it replaces, and deleting that old hex cannot take the new file with it.
+ * The replaced file is left to the orphan sweep of the cleanup.
+ */
+function hexKey(jobId: string): string {
+	return `hex/${jobId}.hex`;
 }
 
 function logKey(jobId: string): string {
@@ -425,7 +430,7 @@ export async function uploadUrls(worker: WorkerRow, jobId: string): Promise<{ he
 	);
 	if (!rows[0]) throw new HttpError(409, NOT_YOURS);
 	return {
-		hexUrl: await presignUpload(hexKey(rows[0].cache_key)),
+		hexUrl: await presignUpload(hexKey(jobId)),
 		logUrl: await presignUpload(logKey(jobId)),
 	};
 }
@@ -457,7 +462,7 @@ export async function completeJob(worker: WorkerRow, jobId: string, input: Compl
 		let artifactId: string | null = null;
 		if (input.result === 'ok' && input.hex) {
 			// We do not trust the worker blindly: the file must really be in storage.
-			const size = await objectSize(hexKey(job.cache_key));
+			const size = await objectSize(hexKey(jobId));
 			if (size === null) throw new HttpError(400, 'The hex was not uploaded to storage');
 			if (size !== input.hex.sizeBytes) {
 				throw new HttpError(400, `Hex size mismatch (uploaded ${size} B, reported ${input.hex.sizeBytes} B)`);
@@ -476,7 +481,7 @@ export async function completeJob(worker: WorkerRow, jobId: string, input: Compl
 					job.target,
 					job.tags,
 					input.hex.filename.replace(/[^\w.-]/g, '_'),
-					hexKey(job.cache_key),
+					hexKey(jobId),
 					input.logUploaded ? logKey(jobId) : null,
 					input.hex.sizeBytes,
 					input.hex.sha256,

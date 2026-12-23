@@ -1,3 +1,4 @@
+import rateLimit from '@fastify/rate-limit';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
 import { Type, type TSchema } from 'typebox';
 import { pool } from '../db.js';
@@ -23,6 +24,7 @@ import {
 	TagVisibilitySchema,
 } from '../services/importer.js';
 import { createJob, getJob, getJobDownload, getJobLog, getJobLogKey, getJobLogText } from '../services/jobs.js';
+import { getSettings } from '../settings.js';
 
 const Nullable = <T extends TSchema>(schema: T) => Type.Union([schema, Type.Null()]);
 
@@ -102,7 +104,25 @@ const JobSchema = Type.Object({
 const ReleaseParams = Type.Object({ release: Type.String() });
 const JobParams = Type.Object({ id: Type.String({ format: 'uuid' }) });
 
+// Requests per minute from one IP over all public endpoints. A page watching a job polls
+// about 80 times a minute, so this leaves room for several of them behind one address.
+const PUBLIC_REQUESTS_PER_MINUTE = 600;
+// POST /api/jobs per hour from one IP is this many times the hourly build limit, at least
+// POST_JOBS_MIN_PER_HOUR. The build limits do not count a response from the cache, but each one
+// still writes a job to the DB; this bounds how many.
+const POST_JOBS_PER_BUILD_LIMIT = 3;
+const POST_JOBS_MIN_PER_HOUR = 60;
+
 export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
+	// Applies to the routes of this plugin only: the admin and worker endpoints are authenticated.
+	// The counters live in the memory of this process (a restart clears them; more API instances
+	// would each count on their own).
+	await app.register(rateLimit, {
+		max: PUBLIC_REQUESTS_PER_MINUTE,
+		timeWindow: '1 minute',
+		keyGenerator: (request) => rateLimitKey(request.ip),
+	});
+
 	app.get(
 		'/api/releases',
 		{
@@ -268,6 +288,15 @@ export const publicRoutes: FastifyPluginAsyncTypebox = async (app) => {
 					400: ErrorSchema,
 					404: ErrorSchema,
 					429: ErrorSchema,
+				},
+			},
+			config: {
+				rateLimit: {
+					max: async () => {
+						const { limits } = await getSettings();
+						return Math.max(POST_JOBS_MIN_PER_HOUR, POST_JOBS_PER_BUILD_LIMIT * limits.maxJobsPerHourPerIp);
+					},
+					timeWindow: '1 hour',
 				},
 			},
 		},

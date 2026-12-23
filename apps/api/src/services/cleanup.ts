@@ -64,8 +64,10 @@ async function cleanArtifacts(db: Db, result: CleanupResult): Promise<void> {
 			result.logs += 1;
 		}
 		// jobs.artifact_id is nulled automatically (ON DELETE SET NULL); the job then reports that the hex has expired.
-		await db.query('DELETE FROM artifacts WHERE id = $1', [artifact.id]);
-		result.artifacts += 1;
+		// A build that finished in the meantime has pointed the record at its own new file (completeJob):
+		// the record then stays, only the old file is gone.
+		const deleted = await db.query('DELETE FROM artifacts WHERE id = $1 AND s3_key = $2', [artifact.id, artifact.s3_key]);
+		result.artifacts += deleted.rowCount ?? 0;
 	}
 }
 

@@ -18,7 +18,8 @@ export async function deleteArtifact(id: string): Promise<boolean> {
 		await deleteObject(artifact.log_s3_key);
 		await pool.query('UPDATE jobs SET log_s3_key = NULL WHERE log_s3_key = $1', [artifact.log_s3_key]);
 	}
-	await pool.query('DELETE FROM artifacts WHERE id = $1', [id]);
+	// Not when a build that finished in the meantime has pointed the record at its own new file.
+	await pool.query('DELETE FROM artifacts WHERE id = $1 AND s3_key = $2', [id, artifact.s3_key]);
 	return true;
 }
 

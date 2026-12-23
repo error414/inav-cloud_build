@@ -248,6 +248,9 @@ na závislý tag poslaný bez rodiče; teď ho tiše vypustí.
 - Obě čísla jsou v administraci (nastavení `limits`).
 - Opakované zadání téhož jobu ze stejné IP se počítá jen jednou.
 - Odpověď z keše se nepočítá.
+- Navíc obecná brzda v paměti API (`@fastify/rate-limit`, jen veřejné endpointy): 600 požadavků
+  za minutu z jedné IP a `POST /api/jobs` nejvýš 3× hodinový limit jobů za hodinu (nejméně 60),
+  včetně odpovědí z keše. Restart API počítadla vynuluje.
 - IP z hlavičky od Caddy, IPv6 po `/64`.
 
 ## Mazání hex souborů
@@ -256,6 +259,8 @@ na závislý tag poslaný bez rodiče; teď ho tiše vypustí.
 v administraci v Nastavení. Lhůty se nastavují tamtéž.
 
 - **Hex**: artefakt má v DB `expires_at`; maže se objekt v S3 i s logem a pak záznam.
+  Každý job nahrává hex do vlastního souboru (`hex/<id jobu>.hex`). Nový build stejné kombinace
+  přepíše záznam na svůj soubor, starý soubor smaže úklid osiřelých souborů.
   Job zůstane v historii a stahování vrací 410.
 - **Logy** neúspěšných buildů se mažou po vlastní, delší lhůtě.
 - **Historie jobů**: dokončený job zmizí po 90 dnech (až když nemá hex ani log).
@@ -415,6 +420,8 @@ v administraci v Nastavení. Lhůty se nastavují tamtéž.
 
 - `.env`: `APP_ENV=prod`, `COMPOSE_PROFILES=` (bez testovacího S3 a Admineru),
   skutečné `S3_*`, `SITE_ADDRESS` s doménou.
+- S doménou v `SITE_ADDRESS` musí být `HTTP_PORT=80` a `HTTPS_PORT=443`: Caddy na nich získává
+  certifikát a na 443 web běží. S výchozími 8080 a 8443 certifikát nezíská.
 - **gVisor na stroji s workerem** (jen Linux): nainstalovat `runsc` podle
   https://gvisor.dev/docs/user_guide/install/, pak `sudo runsc install`,
   `sudo systemctl reload docker` a zkouška `docker run --rm --runtime=runsc hello-world`.
