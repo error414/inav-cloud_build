@@ -17,7 +17,7 @@ a keš s nimi počítají od začátku.
 | Klient | jen pro přihlášeného admina (Caddy `forward_auth` na `/api/admin/me`, stejně jako Adminer); nepřihlášený prohlížeč jde na přihlášení administrace a po něm zpět (`/admin/?next=<cesta>`). Veřejné API pod `/api` zůstává otevřené |
 | Zadávání buildů | přes API anonymně; z jedné IP nejvýš 3 aktivní joby a 20 jobů za hodinu (obojí nastavitelné v administraci) |
 | Přihlášení do administrace | vestavěný účet z `.env` (`ADMIN_USER`, `ADMIN_PASSWORD`) a účty v DB spravované v administraci (Users); všechny mají plná práva, role se neřeší; cookie nebo HTTP Basic |
-| Sandbox | build kontejner přes gVisor (`runsc`) v produkci, `runc` v devu |
+| Sandbox | build kontejner Dockeru (výchozí runtime `runc`) bez sítě, bez capabilities, s limitem paměti a procesů; gVisor (`runsc`) se nepoužívá |
 | Worker | proces na hostiteli, na stejném nebo jiném stroji než API |
 | Nastavení | infrastruktura a tajné údaje v jednom `.env`, provozní nastavení v DB |
 | Skripty | jediný vstupní skript `./ctl` |
@@ -34,7 +34,7 @@ a keš s nimi počítají od začátku.
       Postgres         S3 (prod: skutečné, dev: kontejner)
           ▲                 ▲
           │ HTTP + token    │ předpodepsaná URL
-        Worker ── docker run --runtime=runsc ──> build kontejner
+        Worker ── docker run --network=none ──> build kontejner
 ```
 
 - Administrace: změny přes formulář a tlačítko Uložit, socket.io jen na čtení
@@ -45,7 +45,7 @@ a keš s nimi počítají od začátku.
 ## Worker
 
 - Bere joby z fronty přes API, pro každý spustí
-  `docker run --runtime=<runtime> --network=none` s limity CPU, RAM a času.
+  `docker run --network=none` s limity CPU, RAM a času.
 - Build kontejner nemá síť ani přístupy. Hex zapíše do výstupního adresáře,
   nahraje ho worker přes předpodepsanou URL.
 - Každý worker má vlastní token vygenerovaný v administraci.
@@ -293,8 +293,8 @@ v administraci v Nastavení. Lhůty se nastavují tamtéž.
 4. **Administrace** (hotovo): React + Vite pod `/admin/`. Živý přehled přes socket.io
    (workery, běžící buildy, fronta, log), releasy se skupinami tagů, targety a odchylkami,
    JSON import s náhledem změn, workery, nastavení. Úpravy se ukládají až tlačítkem Uložit.
-5. **Úklid a sandbox** (hotovo): mazání hexů, logů, historie, osiřelých souborů
-   a starých build image; worker kontroluje runtime a bez sandboxu v produkci varuje.
+5. **Úklid** (hotovo): mazání hexů, logů, historie, osiřelých souborů
+   a starých build image.
 6. **Klient** (hotovo): `apps/client`, React + Vite na kořenové adrese `/`. Výběr verze (releasu),
    targetu a voleb, stránka buildu `/jobs/<id>` s průběhem, výpisem a stažením hexu.
    Používá jen veřejné API a stav čte dotazováním. Poslední volbu a nedávné buildy
@@ -422,12 +422,10 @@ v administraci v Nastavení. Lhůty se nastavují tamtéž.
   skutečné `S3_*`, `SITE_ADDRESS` s doménou.
 - S doménou v `SITE_ADDRESS` musí být `HTTP_PORT=80` a `HTTPS_PORT=443`: Caddy na nich získává
   certifikát a na 443 web běží. S výchozími 8080 a 8443 certifikát nezíská.
-- **gVisor na stroji s workerem** (jen Linux): nainstalovat `runsc` podle
-  https://gvisor.dev/docs/user_guide/install/, pak `sudo runsc install`,
-  `sudo systemctl reload docker` a zkouška `docker run --rm --runtime=runsc hello-world`.
-  Do `.env` workera `WORKER_RUNTIME=runsc`.
-- Worker při startu skončí chybou, když Docker nastavený runtime nezná. Když
-  mimo `APP_ENV=dev` běží na `runc`, pracuje dál, ale v administraci u něj svítí varování.
+- Buildy běží ve výchozím runtime Dockeru (`runc`), sdílejí tedy jádro se strojem workera.
+  Podpora gVisoru (`WORKER_RUNTIME=runsc`) byla odstraněna: `docker build` při přípravě image
+  jiný runtime použít neumí, takže by gVisor kryl jen samotný `ninja`. Kód v buildu je z repozitáře
+  a refu, které zadává admin; od uživatele přicházejí jen kontrolovaná makra.
 
 ### Worker jako služba (systemd)
 
@@ -458,7 +456,7 @@ Na Ubuntu nevyzkoušeno.
   stačí `sudo systemctl restart icb-worker`.
 - **Vypnutí**: `systemctl stop` pošle `SIGTERM` jen workeru (`KillMode=mixed`). Ten až 30 s
   čeká na běžící buildy, vrátí joby do fronty a odhlásí se od API; systemd mu dává 60 s.
-- **Chyba při startu** (chybí token, Docker nezná `runsc`): worker skončí a systemd ho
+- **Chyba při startu** (chybí token, neběží Docker): worker skončí a systemd ho
   po 10 s zkouší znovu. Důvod je v `journalctl`.
 - **Více workerů na jednom stroji**: unit zkopírovat pod jiným jménem a s jiným env souborem.
   Každý worker potřebuje vlastní `WORKER_TOKEN` a `WORKER_WORK_DIR`.
@@ -466,6 +464,4 @@ Na Ubuntu nevyzkoušeno.
 ## Otevřené otázky
 
 - Graceful vypnutí workera (Ctrl+C vrátí joby do fronty) není vyzkoušené.
-- gVisor (`WORKER_RUNTIME=runsc`) není vyzkoušený, na Windows nejde pustit.
-  Neví se, jestli v něm build INAV projde a jak moc ho zpomalí.
 - Úklid s víc instancemi API: zámek v Postgresu brání souběhu, nevyzkoušeno.

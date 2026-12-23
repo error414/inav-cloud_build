@@ -214,14 +214,12 @@ export class JobRun {
 			'--security-opt=no-new-privileges',
 			'--pids-limit=1024',
 			`--memory=${config.buildMemory}`,
-			// The hex goes to an anonymous volume. Under gVisor (runsc) the container's own filesystem
-			// stays inside the sandbox, so `docker cp` would find /out empty. Removed with the container.
+			// The hex goes to an anonymous volume, removed with the container.
 			'--volume',
 			'/out',
 			'--env',
 			`ICB_TAGS=${job.tags.join(' ')}`,
 		];
-		if (config.runtime) args.push(`--runtime=${config.runtime}`);
 		if (config.buildCpus) args.push(`--cpus=${config.buildCpus}`);
 		args.push(image, job.target);
 

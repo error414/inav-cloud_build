@@ -51,15 +51,11 @@ export const config = {
 	token: required('WORKER_TOKEN'),
 	hostname: hostname(),
 	concurrency: Math.max(1, int('WORKER_CONCURRENCY', 1)),
-	/** Docker runtime for build containers; empty = Docker's default runtime. */
-	runtime: optional('WORKER_RUNTIME', ''),
 	buildMemory: optional('WORKER_BUILD_MEMORY', '4g'),
 	buildCpus: optional('WORKER_BUILD_CPUS', ''),
 	minFreeDiskBytes: int('WORKER_MIN_FREE_DISK_GB', 5) * 1024 ** 3,
 	/** A build image unused for longer than this is deleted. */
 	imageRetentionMs: int('WORKER_IMAGE_RETENTION_DAYS', 14) * 24 * 3600 * 1000,
-	/** dev = a development machine where the sandbox is not required. */
-	dev: optional('APP_ENV', 'prod') === 'dev',
 	workDir: resolve(ROOT_DIR, optional('WORKER_WORK_DIR', 'var/worker')),
 	buildImageDir: resolve(ROOT_DIR, 'docker/build-image'),
 	/** Lock files shared by all workers on this machine (one Docker), so it is outside the work directory. */

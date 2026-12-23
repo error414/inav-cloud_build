@@ -70,7 +70,7 @@ export const workerRoutes: FastifyPluginAsyncTypebox = async (app) => {
 				body: Type.Object({
 					hostname: Type.String({ maxLength: 200 }),
 					version: Type.String({ maxLength: 50 }),
-					runtime: Type.String({ maxLength: 50, description: 'Docker runtime used for builds (runc, runsc, …)' }),
+					runtime: Type.String({ maxLength: 50, description: 'Docker runtime the builds run with (the default one of the Docker on the worker machine)' }),
 					capacity: Type.Integer({ minimum: 1, maximum: 64, description: 'Number of concurrent builds' }),
 				}),
 				response: {

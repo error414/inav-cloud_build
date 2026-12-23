@@ -66,22 +66,12 @@ export async function listJobContainers(workerId: string): Promise<Array<{ name:
 		.map(([name, jobId]) => ({ name, jobId }));
 }
 
-/** Docker's default runtime (runc, runsc, …), all installed runtimes and the data directory. */
-export async function dockerInfo(): Promise<{ runtime: string; runtimes: string[]; rootDir: string } | null> {
-	const { code, lines } = await dockerOutput([
-		'info',
-		'--format',
-		'{{.DefaultRuntime}}\t{{.DockerRootDir}}\t{{json .Runtimes}}',
-	]);
-	const [runtime, rootDir, runtimesJson] = (lines[0] ?? '').split('\t');
+/** Docker's default runtime (the one the builds run with) and the data directory. */
+export async function dockerInfo(): Promise<{ runtime: string; rootDir: string } | null> {
+	const { code, lines } = await dockerOutput(['info', '--format', '{{.DefaultRuntime}}\t{{.DockerRootDir}}']);
+	const [runtime, rootDir] = (lines[0] ?? '').split('\t');
 	if (code !== 0 || !runtime) return null;
-	let runtimes: string[] = [runtime];
-	try {
-		runtimes = Object.keys(JSON.parse(runtimesJson ?? '{}') as Record<string, unknown>);
-	} catch {
-		// older Docker without a runtime list – only the default one remains
-	}
-	return { runtime, runtimes, rootDir: rootDir ?? '' };
+	return { runtime, rootDir: rootDir ?? '' };
 }
 
 /** Tags of all build images on this machine. */

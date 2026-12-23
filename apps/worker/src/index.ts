@@ -45,8 +45,6 @@ let accepting = true;
 let shuttingDown = false;
 let heartbeatSeconds = 5;
 let dockerRootDir = '';
-// Persistent warning shown next to the worker in the admin UI (e.g. builds without a sandbox).
-let warning = '';
 
 function fatal(message: string): never {
 	console.error(message);
@@ -65,19 +63,8 @@ async function register(): Promise<void> {
 	const info = await dockerInfo();
 	if (!info) fatal('Docker is not available. The worker needs a running Docker.');
 	dockerRootDir = info.rootDir;
-	const runtime = config.runtime || info.runtime;
-
-	if (config.runtime && !info.runtimes.includes(config.runtime)) {
-		fatal(
-			`Docker does not know the runtime "${config.runtime}" (WORKER_RUNTIME). Available: ${info.runtimes.join(', ')}.\n` +
-				'For gVisor, install runsc and register it with Docker (see docs/PLAN.md, section "Produkce").',
-		);
-	}
-	// runc shares the host kernel; untrusted code in a build would have nothing between it and the machine.
-	if (runtime === 'runc' && !config.dev) {
-		warning = 'Builds run without a sandbox (runtime runc). For production set WORKER_RUNTIME=runsc.';
-		console.warn(warning);
-	}
+	// Builds run with Docker's default runtime; it is reported only for the admin UI.
+	const runtime = info.runtime;
 
 	for (let attempt = 1; ; attempt++) {
 		try {
@@ -349,7 +336,7 @@ async function heartbeat(): Promise<void> {
 				? `Low disk space (${(system.diskFreeBytes! / 1024 ** 3).toFixed(1)} GB free), not accepting new jobs`
 				: starting
 					? 'Starting, checking the build images'
-					: [preparing, warning].filter(Boolean).join(' · ').slice(0, 500)) || undefined;
+					: preparing.slice(0, 500)) || undefined;
 
 	const response = await api<HeartbeatResponse>(
 		'/api/worker/heartbeat',
